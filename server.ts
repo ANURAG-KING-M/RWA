@@ -712,7 +712,7 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
 
   try {
     let targetPdfUrl = rawUrl;
-    let fileName = 'gb_study_notes.pdf';
+    let fileName = 'l2r_study_notes.pdf';
 
     // If URL is a Vidyagram play.php?type=pdf resolver, resolve the signed CDN PDF URL first
     if (rawUrl.includes('play.php') && rawUrl.includes('type=pdf')) {
@@ -867,7 +867,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`GB STUDY server running at http://0.0.0.0:${PORT}`);
+    console.log(`L2R STUDY server running at http://0.0.0.0:${PORT}`);
   });
 }
 

@@ -54,7 +54,7 @@ export const BatchCard: React.FC<BatchCardProps> = ({
             }`}
           />
           <span className="text-[11px] font-bold tracking-[0.18em] uppercase text-zinc-400 truncate">
-            GB STUDY
+            L2R STUDY
           </span>
         </div>
 

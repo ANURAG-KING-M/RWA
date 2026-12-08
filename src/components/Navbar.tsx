@@ -24,7 +24,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <header className="sticky top-0 z-40 nav-glass">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
-        {/* Brand Lockup: App Icon + GB STUDY */}
+        {/* Brand Lockup: App Icon + L2R STUDY */}
         <button
           onClick={onGoHome}
           className="flex items-center gap-3 text-left focus:outline-none whitespace-nowrap shrink-0"
@@ -32,7 +32,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg overflow-hidden bg-white/10 ring-1 ring-white/15 shrink-0">
             <img
               src={APP_ICON}
-              alt="GB STUDY"
+              alt="L2R STUDY"
               className="w-full h-full object-cover"
               referrerPolicy="no-referrer"
               onError={(e) => {
@@ -41,7 +41,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             />
           </div>
           <span className="font-heading font-bold text-base sm:text-lg tracking-[0.18em] text-[#f3d18d] uppercase whitespace-nowrap shrink-0">
-            GB STUDY
+            L2R STUDY
           </span>
         </button>
 

@@ -31,7 +31,7 @@ export default function App() {
   // Enrolled list (persisted in localStorage)
   const [enrolledIds, setEnrolledIds] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('gbstudy_enrolled') || localStorage.getItem('studybee_wishlist');
+      const saved = localStorage.getItem('l2rstudy_enrolled') || localStorage.getItem('gbstudy_enrolled') || localStorage.getItem('studybee_wishlist');
       return saved ? JSON.parse(saved).map(String) : [];
     } catch {
       return [];
@@ -93,7 +93,7 @@ export default function App() {
         ? prev.filter((id) => id !== idStr)
         : [...prev, idStr];
       try {
-        localStorage.setItem('gbstudy_enrolled', JSON.stringify(next));
+        localStorage.setItem('l2rstudy_enrolled', JSON.stringify(next));
       } catch {}
       return next;
     });
@@ -411,7 +411,7 @@ export default function App() {
       {/* Minimal Footer */}
       <footer className="border-t border-white/[0.06] bg-[#06070a] py-6 px-4 sm:px-6 text-zinc-500 text-xs">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <p>© {new Date().getFullYear()} GB STUDY</p>
+          <p>© {new Date().getFullYear()} L2R STUDY</p>
           <div className="flex items-center gap-5">
             <button
               onClick={() => {

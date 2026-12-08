@@ -211,7 +211,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
                 {pdfTitle}
               </h2>
               <p className="text-[10px] sm:text-[11px] text-blue-400 font-semibold">
-                GB STUDY • In-App Document Reader
+                L2R STUDY • In-App Document Reader
               </p>
             </div>
           </div>

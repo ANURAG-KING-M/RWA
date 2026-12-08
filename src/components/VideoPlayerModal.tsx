@@ -304,7 +304,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               {currentTitle}
             </h2>
             <p className="text-[10px] sm:text-[11px] text-blue-400 font-semibold tracking-wide flex items-center gap-2">
-              <span>GB STUDY • Lecture Player</span>
+              <span>L2R STUDY • Lecture Player</span>
               {videoData?.player_url && (
                 <span className="hidden sm:inline-block px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-300 text-[10px]">
                   Mode: {playerMode === 'native' ? 'Fast Player' : 'Web Player'}

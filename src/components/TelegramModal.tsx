@@ -37,7 +37,7 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({ isOpen, onClose })
         <div className="flex flex-col items-center text-center mt-2 mb-6">
           <div className="relative mb-4">
             <div className="w-20 h-20 rounded-2xl overflow-hidden ring-4 ring-blue-500/30 shadow-[0_0_25px_rgba(37,99,235,0.4)]">
-              <img src={APP_ICON} alt="GB STUDY" className="w-full h-full object-cover" />
+              <img src={APP_ICON} alt="L2R STUDY" className="w-full h-full object-cover" />
             </div>
             <div className="absolute -bottom-2 -right-2 w-9 h-9 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-lg ring-2 ring-[#180e28]">
               <Send className="w-4 h-4" />
@@ -49,7 +49,7 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({ isOpen, onClose })
           </span>
 
           <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight font-heading">
-            Join GB STUDY Telegram Channel
+            Join L2R STUDY Telegram Channel
           </h2>
 
           <p className="text-sm text-stone-300 mt-2 leading-relaxed">
