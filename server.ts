@@ -34,6 +34,12 @@ const UPSTREAM_HEADERS = {
   'Accept': 'application/json, text/plain, */*'
 };
 
+function wrapImgProxy(url?: string): string {
+  const u = String(url || '').trim();
+  if (!u || !/^https?:\/\//i.test(u)) return '';
+  return `/api/img_proxy?url=${encodeURIComponent(u)}`;
+}
+
 function extractYoutubeId(raw?: string): string {
   const u = String(raw || '').trim();
   if (!u) return '';
@@ -118,7 +124,7 @@ app.get(['/api/batches', '/batches.json'], async (_req: Request, res: Response) 
             id,
             oldId: reverseOldMap.get(id),
             title: String(item.name).trim(),
-            thumbnail: String(item.thumbnail || '').trim()
+            thumbnail: wrapImgProxy(item.thumbnail)
           };
         });
 
@@ -278,7 +284,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
         title: folder.name,
         material_type: 'FOLDER',
         type: 'FOLDER',
-        thumbnail: folder.image || '',
+        thumbnail: wrapImgProxy(folder.image),
         videos_count: folder.videos ?? 0,
         files_count: folder.pdfs ?? 0
       });
@@ -331,7 +337,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
         title: clsTitle,
         material_type: 'VIDEO',
         type: 'VIDEO',
-        thumbnail: cls.image || '',
+        thumbnail: wrapImgProxy(cls.image),
         duration: '',
         duration_in_secs: String(cls.duration || 0),
         event_date: cls.startDate || cls.addedAt || cls.classCreatedAt || '',
@@ -379,6 +385,177 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     const error = err as Error;
     console.error('Error in folder_contents:', error.message);
     res.status(500).json({ status: 500, message: error.message, data: [] });
+  }
+});
+
+// API: Course Live / Recent Classes & Tests aggregation
+app.get('/api/course_extras', async (req: Request, res: Response) => {
+  const rawCourseId = (req.query.course_id as string) || (req.query.id as string);
+  if (!rawCourseId) {
+    return res.status(400).json({ error: 'course_id is required' });
+  }
+
+  const courseId = await resolveCourseId(rawCourseId);
+  const cacheKey = `extras_${courseId}`;
+  const cached = cache.get(cacheKey);
+  if (cached && Date.now() - cached.time < 1000 * 60 * 15) {
+    return res.json(cached.data);
+  }
+
+  try {
+    const fetchFolderJson = async (pathArr: string[]) => {
+      const q = new URLSearchParams({
+        action: 'folder',
+        courseId,
+        userId: DEFAULT_USER_ID
+      });
+      if (pathArr.length > 0) q.set('path', JSON.stringify(pathArr));
+      const r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
+      if (!r.ok) return null;
+      return (await r.json()) as {
+        state?: number;
+        data?: {
+          folders?: Array<{ name?: string }>;
+          classes?: Array<Record<string, unknown>>;
+        };
+      };
+    };
+
+    const root = await fetchFolderJson([]);
+    const rawClasses: Array<Record<string, unknown>> = [...(root?.data?.classes || [])];
+
+    const topFolders = (root?.data?.folders || []).slice(0, 12);
+    const subResults = await Promise.all(
+      topFolders.map(async (f) => {
+        if (!f.name) return null;
+        const sub = await fetchFolderJson([f.name]);
+        return { name: f.name, data: sub?.data };
+      })
+    );
+
+    const nestedTargets: Array<[string, string]> = [];
+    for (const sub of subResults) {
+      if (!sub?.data) continue;
+      if (Array.isArray(sub.data.classes) && sub.data.classes.length > 0) {
+        rawClasses.push(...sub.data.classes);
+      } else if (Array.isArray(sub.data.folders) && sub.data.folders.length > 0) {
+        for (const nf of sub.data.folders.slice(0, 3)) {
+          if (nf.name) nestedTargets.push([sub.name, nf.name]);
+        }
+      }
+    }
+
+    if (nestedTargets.length > 0) {
+      const nestedResults = await Promise.all(
+        nestedTargets.slice(0, 10).map((p) => fetchFolderJson(p))
+      );
+      for (const nr of nestedResults) {
+        if (nr?.data?.classes) {
+          rawClasses.push(...nr.data.classes);
+        }
+      }
+    }
+
+    const seenVideoIds = new Set<string>();
+    const seenTestIds = new Set<string>();
+    const liveItems: Array<Record<string, unknown>> = [];
+    const allVideoItems: Array<Record<string, unknown> & { _sortTs: number }> = [];
+    const tests: Array<{
+      id: string;
+      title: string;
+      questions: number;
+      marks: number;
+      durationMins: number;
+      classTitle?: string;
+      classId?: string;
+    }> = [];
+
+    for (const cls of rawClasses) {
+      const videoId = String(cls.classId || cls._id || cls.courseClassId || '').trim();
+      if (!videoId || seenVideoIds.has(videoId)) continue;
+      seenVideoIds.add(videoId);
+
+      const clsCourseId = String(cls.course || courseId).trim();
+      const ytRaw = String(cls.class_link || cls.link || '').trim();
+      const isYt = Boolean(cls.isYoutubeRedirect) || /youtube\.com|youtu\.be/i.test(ytRaw);
+      const clsTitle = String(cls.title || 'Untitled Lecture').trim();
+
+      const rawPdfs = Array.isArray(cls.classPdf) ? (cls.classPdf as Array<Record<string, unknown>>) : [];
+      const attachedPdfs = rawPdfs
+        .map((p) => {
+          const pdfId = String(p.id || p.pdfId || p._id || '').trim();
+          if (!pdfId) return null;
+          const pdfTitle = String(p.title || p.fileName || p.name || 'Class Notes').trim();
+          const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(clsCourseId)}&class_id=${encodeURIComponent(videoId)}&pdf_id=${encodeURIComponent(pdfId)}`;
+          const asset = p.asset as { sizeBytes?: number } | undefined;
+          return { id: pdfId, title: pdfTitle, pdf_link: pdfLink, sizeBytes: asset?.sizeBytes || 0 };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      const firstPdfUrl = attachedPdfs[0]?.pdf_link || '';
+      classMetaCache.set(`${clsCourseId}_${videoId}`, {
+        title: clsTitle,
+        ytUrl: isYt ? ytRaw : '',
+        pdfUrl: firstPdfUrl
+      });
+
+      const streamStatus = String(cls.streamStatus || '').toLowerCase();
+      const isLiveNow = Boolean(cls.isLive) || streamStatus === 'live';
+      const isUpcoming = streamStatus === 'upcoming' || (cls.hasPlayback === false && !isYt && !ytRaw);
+
+      const dateStr = String(cls.startDate || cls.addedAt || cls.classCreatedAt || '');
+      const sortTs = dateStr ? new Date(dateStr).getTime() || 0 : 0;
+
+      const normalized = {
+        id: videoId,
+        course_id: clsCourseId,
+        Title: clsTitle,
+        title: clsTitle,
+        material_type: 'VIDEO',
+        type: 'VIDEO',
+        thumbnail: wrapImgProxy(String(cls.image || '')),
+        duration: '',
+        duration_in_secs: String(cls.duration || 0),
+        event_date: dateStr,
+        teacherName: String(cls.teacherName || ''),
+        pdf_link: firstPdfUrl,
+        class_pdfs: attachedPdfs,
+        live_status: isLiveNow ? 1 : isUpcoming ? 2 : 0,
+        _sortTs: sortTs
+      };
+
+      if (isLiveNow || isUpcoming) {
+        liveItems.push(normalized);
+      }
+      allVideoItems.push(normalized);
+
+      const rawTests = Array.isArray(cls.classTest) ? (cls.classTest as Array<Record<string, unknown>>) : [];
+      for (const t of rawTests) {
+        const tid = String(t.id || t._id || '').trim();
+        if (!tid || seenTestIds.has(tid)) continue;
+        seenTestIds.add(tid);
+        tests.push({
+          id: tid,
+          title: String(t.title || t.name || t.series_name || 'Practice Test').trim(),
+          questions: Number(t.totalquestion || t.totalQuestion || 0),
+          marks: Number(t.marks || 0),
+          durationMins: Number(t.series_time || 0),
+          classTitle: clsTitle,
+          classId: videoId
+        });
+      }
+    }
+
+    allVideoItems.sort((a, b) => b._sortTs - a._sortTs);
+    const recent = allVideoItems.slice(0, 25).map(({ _sortTs: _unused, ...rest }) => rest);
+
+    const payload = { live: liveItems, recent, tests };
+    cache.set(cacheKey, { time: Date.now(), data: payload });
+    return res.json(payload);
+  } catch (err: unknown) {
+    const error = err as Error;
+    console.error('Error in course_extras:', error.message);
+    return res.status(500).json({ live: [], recent: [], tests: [], error: error.message });
   }
 });
 
@@ -486,6 +663,43 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     const error = err as Error;
     console.error('Error in video_details:', error.message);
     res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// API: Proxy Thumbnails & Course Images (avoids CDN Referer hotlink 403s)
+app.get('/api/img_proxy', async (req: Request, res: Response) => {
+  const rawUrl = req.query.url as string;
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return res.status(400).send('Invalid url parameter');
+  }
+
+  try {
+    const response = await fetch(rawUrl, {
+      headers: {
+        'User-Agent': UPSTREAM_HEADERS['User-Agent'],
+        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+      }
+    });
+
+    if (!response.ok) {
+      return res.status(response.status).send('Image fetch failed');
+    }
+
+    const ct = response.headers.get('content-type') || 'image/jpeg';
+    if (!ct.startsWith('image/')) {
+      return res.status(404).send('Not an image');
+    }
+
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    return res.end(buffer);
+  } catch (err: unknown) {
+    const error = err as Error;
+    console.error('Error in img proxy:', error.message);
+    return res.status(500).send('Image proxy failure');
   }
 });
 

@@ -67,3 +67,19 @@ export interface BreadcrumbItem {
   id: string;
   title: string;
 }
+
+export interface CourseTestItem {
+  id: string;
+  title: string;
+  questions: number;
+  marks: number;
+  durationMins: number;
+  classTitle?: string;
+  classId?: string;
+}
+
+export interface CourseExtrasResponse {
+  live: ContentItem[];
+  recent: ContentItem[];
+  tests: CourseTestItem[];
+}
