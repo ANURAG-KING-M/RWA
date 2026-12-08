@@ -33,10 +33,9 @@ import localBatchesData from './data/batches.json';
 const ITEMS_PER_PAGE = 12;
 
 export default function App() {
-  // Batches state (initialized from local JSON for instant paint, updated via API)
-  const initialBatches: Batch[] = (localBatchesData.new || []) as Batch[];
-  const [batches, setBatches] = useState<Batch[]>(initialBatches);
-  const [loadingBatches, setLoadingBatches] = useState<boolean>(false);
+  // Batches state (fetched live from server, fallback to local JSON only if offline)
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [loadingBatches, setLoadingBatches] = useState<boolean>(true);
 
   // Tabs: 'new' (all latest batches) or 'wishlist' (enrolled batches)
   const [currentTab, setCurrentTab] = useState<'new' | 'wishlist'>('new');
@@ -79,6 +78,7 @@ export default function App() {
   // Fetch dynamic batches on mount
   useEffect(() => {
     async function loadBatches() {
+      setLoadingBatches(true);
       try {
         const res = await fetch('/api/batches');
         if (res.ok) {
@@ -86,10 +86,13 @@ export default function App() {
           const list = [...(data.new || []), ...(data.old || [])];
           if (list.length > 0) {
             setBatches(list);
+            return;
           }
         }
+        setBatches((localBatchesData.new || []) as Batch[]);
       } catch (err) {
         console.warn('Using local batches data:', err);
+        setBatches((localBatchesData.new || []) as Batch[]);
       } finally {
         setLoadingBatches(false);
       }
@@ -102,7 +105,9 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const idParam = params.get('id') || params.get('courseId');
     if (idParam && batches.length > 0) {
-      const found = batches.find((b) => String(b.id) === String(idParam));
+      const found = batches.find(
+        (b) => String(b.id) === String(idParam) || (b.oldId && String(b.oldId) === String(idParam))
+      );
       if (found) setActiveBatch(found);
     }
   }, [batches]);
@@ -370,7 +375,16 @@ export default function App() {
             </div>
 
             {/* Batches Grid */}
-            {displayedBatches.length > 0 ? (
+            {loadingBatches ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+                {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                  <div
+                    key={n}
+                    className="h-72 rounded-2xl bg-[#130a1c] border border-white/5 skel"
+                  />
+                ))}
+              </div>
+            ) : displayedBatches.length > 0 ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
                 {displayedBatches.map((batch, index) => (
                   <BatchCard
@@ -435,7 +449,7 @@ export default function App() {
       {/* Video Player Modal */}
       {activeVideo && activeBatch && (
         <VideoPlayerModal
-          courseId={activeBatch.id}
+          courseId={activeVideo.item.course_id || activeBatch.id}
           videoId={activeVideo.item.id}
           videoTitle={activeVideo.item.Title || activeVideo.item.title}
           onClose={() => setActiveVideo(null)}

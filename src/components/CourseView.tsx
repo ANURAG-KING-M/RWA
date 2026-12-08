@@ -51,7 +51,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
 
     try {
       const res = await fetch(
-        `/api/folder_contents?course_id=${batch.id}&parent_id=${currentFolder.id}&start=0`
+        `/api/folder_contents?course_id=${encodeURIComponent(String(batch.id))}&parent_id=${encodeURIComponent(currentFolder.id)}&start=0`
       );
       if (!res.ok) throw new Error('Failed to load course contents');
       const json = await res.json();
@@ -71,6 +71,10 @@ export const CourseView: React.FC<CourseViewProps> = ({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    setNavigationStack([{ id: '-1', title: batch.title }]);
+  }, [batch.id]);
 
   useEffect(() => {
     fetchContents();
@@ -433,8 +437,20 @@ export const CourseView: React.FC<CourseViewProps> = ({
                       </button>
                     )}
 
-                    {/* Associated PDF button if exists */}
-                    {pdfUrl && (
+                    {/* Associated PDF button(s) if exists */}
+                    {item.class_pdfs && item.class_pdfs.length > 0 ? (
+                      item.class_pdfs.map((cpdf, cIdx) => (
+                        <button
+                          key={cpdf.id + cIdx}
+                          onClick={() => onOpenPdf(cpdf.pdf_link, cpdf.title || `${title} - Notes`)}
+                          className="px-3 py-2 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-blue-300 border border-blue-400/30 text-xs font-bold flex items-center gap-1.5 transition-colors"
+                          title={cpdf.title || 'View Class Notes'}
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          <span>{item.class_pdfs!.length > 1 ? `Notes ${cIdx + 1}` : 'Notes'}</span>
+                        </button>
+                      ))
+                    ) : pdfUrl ? (
                       <button
                         onClick={() => onOpenPdf(pdfUrl, `${title} - Notes`)}
                         className="px-3 py-2 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-blue-300 border border-blue-400/30 text-xs font-bold flex items-center gap-1.5 transition-colors"
@@ -443,7 +459,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
                         <FileText className="w-3.5 h-3.5" />
                         <span>Notes</span>
                       </button>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               );

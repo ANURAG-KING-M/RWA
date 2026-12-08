@@ -1,5 +1,6 @@
 export interface Batch {
   id: number | string;
+  oldId?: string;
   title: string;
   thumbnail: string;
   category?: string;
@@ -7,6 +8,13 @@ export interface Batch {
 }
 
 export type MaterialType = 'FOLDER' | 'VIDEO' | 'PDF' | 'NOTES' | 'TEST' | string;
+
+export interface AttachedPdf {
+  id: string;
+  title: string;
+  pdf_link: string;
+  sizeBytes?: number;
+}
 
 export interface ContentItem {
   id: string;
@@ -25,6 +33,9 @@ export interface ContentItem {
   pdf_link?: string;
   pdf_link2?: string;
   download_link?: string;
+  class_pdfs?: AttachedPdf[];
+  teacherName?: string;
+  sizeBytes?: number;
   course_id?: string;
   live_status?: number | string;
   videos_count?: string | number;
