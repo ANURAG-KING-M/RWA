@@ -24,6 +24,7 @@ import type { VideoDetails } from '../types.ts';
 interface VideoPlayerModalProps {
   courseId: string | number;
   videoId: string;
+  userId?: string;
   videoTitle?: string;
   onClose: () => void;
   onOpenPdf?: (url: string, title: string) => void;
@@ -33,9 +34,23 @@ interface VideoPlayerModalProps {
   hasPrev?: boolean;
 }
 
+function extractYoutubeIdClient(raw?: string): string | null {
+  const u = String(raw || '').trim();
+  if (!u) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(u)) return u;
+  const shortMatch = u.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/);
+  if (shortMatch) return shortMatch[1];
+  const vMatch = u.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+  if (vMatch) return vMatch[1];
+  const pathMatch = u.match(/\/(?:embed|live|shorts)\/([a-zA-Z0-9_-]{11})/);
+  if (pathMatch) return pathMatch[1];
+  return null;
+}
+
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   courseId,
   videoId,
+  userId,
   videoTitle,
   onClose,
   onOpenPdf,
@@ -53,6 +68,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [videoData, setVideoData] = useState<VideoDetails | null>(null);
   const [selectedQualityUrl, setSelectedQualityUrl] = useState<string>('');
   const [playerMode, setPlayerMode] = useState<'native' | 'iframe'>('native');
+  const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
+  const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
 
   // Player controls state
   const [isPlaying, setIsPlaying] = useState(false);
@@ -72,12 +89,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     let isCancelled = false;
     setLoading(true);
     setError(null);
+    setVideoData(null);
+    setSelectedQualityUrl('');
+    setPlayerMode('native');
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
 
     async function loadVideo() {
       try {
-        const res = await fetch(`/api/video_details?course_id=${courseId}&video_id=${videoId}`);
-        if (!res.ok) throw new Error('Failed to load lecture details from server');
-        const data = await res.json();
+        const q = new URLSearchParams({
+          course_id: String(courseId),
+          video_id: String(videoId)
+        });
+        if (userId) q.set('user_id', userId);
+        const res = await fetch(`/api/video_details?${q.toString()}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Failed to load lecture details from server');
+        }
         if (isCancelled) return;
 
         if (data && (data.success || data.video_id || data.decoded_video_link || data.file_link)) {
@@ -111,11 +143,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [courseId, videoId]);
+  }, [courseId, videoId, userId]);
+
+  const ytVideoId =
+    extractYoutubeIdClient(selectedQualityUrl) ||
+    extractYoutubeIdClient(videoData?.decoded_video_link);
 
   // Attach video stream to HLS / Native video
   useEffect(() => {
-    if (playerMode !== 'native') return;
+    if (playerMode !== 'native' || ytVideoId) return;
 
     const video = videoRef.current;
     if (!video || !selectedQualityUrl) return;
@@ -125,10 +161,20 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       hlsRef.current = null;
     }
 
-    const isHls = selectedQualityUrl.includes('.m3u8') || selectedQualityUrl.includes('/video?');
-    const streamSrc = isHls
+    const alreadyProxied =
+      selectedQualityUrl.startsWith('/video?') ||
+      selectedQualityUrl.startsWith('/api/video_proxy?');
+    const isHls =
+      alreadyProxied ||
+      /\.m3u8(\?|#|$)/i.test(selectedQualityUrl) ||
+      selectedQualityUrl.includes('hlsproxy.php');
+    const streamSrc = alreadyProxied
+      ? selectedQualityUrl
+      : isHls
       ? `/video?url=${encodeURIComponent(selectedQualityUrl)}`
       : selectedQualityUrl;
+
+    let networkRetries = 0;
 
     if (Hls.isSupported() && isHls) {
       const hls = new Hls({
@@ -143,24 +189,42 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       hls.loadSource(streamSrc);
       hls.attachMedia(video);
 
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.play().then(() => setIsPlaying(true)).catch(() => {
-          setIsPlaying(false);
-        });
+      hls.on(Hls.Events.MANIFEST_PARSED, (_event, parsedData) => {
+        const levels = (parsedData?.levels || []).map((lvl, idx) => ({
+          index: idx,
+          label: lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`
+        }));
+        setHlsLevels(levels);
+        setSelectedHlsLevel(-1);
+        video
+          .play()
+          .then(() => setIsPlaying(true))
+          .catch(() => {
+            setIsPlaying(false);
+          });
       });
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
-              hls.startLoad();
+              if (networkRetries < 2) {
+                networkRetries += 1;
+                hls.startLoad();
+              } else {
+                hls.destroy();
+                if (videoData?.player_url) {
+                  setPlayerMode('iframe');
+                } else {
+                  setError('Network error while streaming this lecture. Please try again.');
+                }
+              }
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
               hls.recoverMediaError();
               break;
             default:
               hls.destroy();
-              // If native HLS failed, automatically switch to official player frame
               if (videoData?.player_url) {
                 setPlayerMode('iframe');
               } else {
@@ -172,9 +236,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl') || !isHls) {
       video.src = streamSrc;
-      video.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+      video
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => setIsPlaying(false));
     }
-  }, [selectedQualityUrl, playerMode, videoData?.player_url]);
+  }, [selectedQualityUrl, playerMode, ytVideoId, videoData?.player_url]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackSpeed;
+    }
+  }, [playbackSpeed, selectedQualityUrl]);
 
   // Video event handlers
   const handleTimeUpdate = () => {
@@ -271,10 +344,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
-  // Check if YouTube link
-  const ytVideoId = videoData?.decoded_video_link && !videoData.decoded_video_link.includes('http') && videoData.decoded_video_link.length === 11
-    ? videoData.decoded_video_link
-    : null;
+  const handleHlsLevelChange = (levelIndex: number) => {
+    setSelectedHlsLevel(levelIndex);
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = levelIndex;
+    }
+    setShowSettingsMenu(false);
+  };
 
   const currentTitle = videoTitle || videoData?.title || 'Lecture Video';
   const notesUrl = videoData?.decoded_pdf_link;
@@ -538,26 +614,60 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   </div>
 
                   {/* Quality */}
-                  {videoData?.qualities && videoData.qualities.length > 0 && (
+                  {hlsLevels.length > 1 ? (
                     <>
                       <p className="font-bold text-white mb-2 pb-1 border-b border-white/10">Quality</p>
                       <div className="space-y-1">
-                        {videoData.qualities.map((q) => (
+                        <button
+                          onClick={() => handleHlsLevelChange(-1)}
+                          className={`w-full py-1.5 px-2.5 rounded-lg text-left font-bold flex items-center justify-between ${
+                            selectedHlsLevel === -1
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-white/5 hover:bg-white/10 text-stone-300'
+                          }`}
+                        >
+                          <span>Auto</span>
+                          {selectedHlsLevel === -1 && <span className="text-[10px]">Active</span>}
+                        </button>
+                        {hlsLevels.map((lvl) => (
                           <button
-                            key={q.quality}
-                            onClick={() => handleQualityChange(q.url)}
+                            key={lvl.index}
+                            onClick={() => handleHlsLevelChange(lvl.index)}
                             className={`w-full py-1.5 px-2.5 rounded-lg text-left font-bold flex items-center justify-between ${
-                              selectedQualityUrl === q.url
+                              selectedHlsLevel === lvl.index
                                 ? 'bg-blue-600 text-white'
                                 : 'bg-white/5 hover:bg-white/10 text-stone-300'
                             }`}
                           >
-                            <span>{q.quality}</span>
-                            {selectedQualityUrl === q.url && <span className="text-[10px]">Active</span>}
+                            <span>{lvl.label}</span>
+                            {selectedHlsLevel === lvl.index && <span className="text-[10px]">Active</span>}
                           </button>
                         ))}
                       </div>
                     </>
+                  ) : (
+                    videoData?.qualities &&
+                    videoData.qualities.length > 0 && (
+                      <>
+                        <p className="font-bold text-white mb-2 pb-1 border-b border-white/10">Quality</p>
+                        <div className="space-y-1">
+                          {videoData.qualities.map((q) => (
+                            <button
+                              key={q.quality}
+                              onClick={() => handleQualityChange(q.url)}
+                              className={`w-full py-1.5 px-2.5 rounded-lg text-left font-bold flex items-center justify-between ${
+                                selectedQualityUrl === q.url
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-white/5 hover:bg-white/10 text-stone-300'
+                              }`}
+                            >
+                              <span>{q.quality}</span>
+                              {selectedQualityUrl === q.url && <span className="text-[10px]">Active</span>}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )
                   )}
                 </div>
               )}

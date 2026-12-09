@@ -11,6 +11,7 @@ export interface UserSession {
   sessionId: string;
   userId: string;
   mobile: string;
+  email?: string;
   firstName?: string;
   token?: string;
   syncedAt?: string;

@@ -283,7 +283,7 @@ export default function App() {
           const syncRes = await fetch(
             hasLocalState
               ? '/api/user/sync'
-              : `/api/user/sync?user_id=${encodeURIComponent(currentSess.userId)}&mobile=${encodeURIComponent(currentSess.mobile || '')}`,
+              : `/api/user/sync?user_id=${encodeURIComponent(currentSess.userId)}&mobile=${encodeURIComponent(currentSess.mobile || '')}&email=${encodeURIComponent(currentSess.email || '')}`,
             hasLocalState
               ? {
                   method: 'POST',
@@ -291,6 +291,7 @@ export default function App() {
                   body: JSON.stringify({
                     userId: currentSess.userId,
                     mobile: currentSess.mobile || '',
+                    email: currentSess.email || '',
                     firstName: currentSess.firstName || '',
                     enrolledIds: localEnrolledSnapshot,
                     batches: localEnrolledBatchObjs
@@ -508,6 +509,7 @@ export default function App() {
               sessionId: payload.session.sessionId,
               userId: payload.session.userId,
               mobile: payload.session.mobile,
+              email: payload.session.email || '',
               firstName: payload.session.firstName,
               enrolledIds: discoveredEnrolled,
               batches: batchesToSync
@@ -531,6 +533,7 @@ export default function App() {
         sessionId: session.sessionId,
         userId: session.userId,
         mobile: session.mobile,
+        email: session.email || '',
         firstName: session.firstName,
         enrolledIds,
         batches: syncedLocalBatches
@@ -551,7 +554,7 @@ export default function App() {
         });
       }
     }
-    await fetchAndMergeBatches(session);
+    await fetchAndMergeBatches(session, { forceRefresh: true });
   };
 
   const handleLogout = async () => {
@@ -835,6 +838,7 @@ export default function App() {
         <VideoPlayerModal
           courseId={activeVideo.item.course_id || activeBatch.id}
           videoId={activeVideo.item.id}
+          userId={session?.userId}
           videoTitle={activeVideo.item.Title || activeVideo.item.title}
           onClose={() => setActiveVideo(null)}
           onOpenPdf={(url, title) => setActivePdf({ url, title })}
@@ -873,6 +877,7 @@ export default function App() {
         session={session}
         enrolledCount={enrolledIds.length}
         localEnrolledIds={enrolledIds}
+        localBatches={batches}
         onLoginSuccess={handleLoginSuccess}
         onSyncNow={handleSyncNow}
         onLogout={handleLogout}

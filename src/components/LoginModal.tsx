@@ -21,6 +21,7 @@ interface LoginModalProps {
   session: UserSession | null;
   enrolledCount: number;
   localEnrolledIds: string[];
+  localBatches?: Batch[];
   onLoginSuccess: (payload: {
     session: UserSession;
     enrolledIds: string[];
@@ -37,6 +38,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   session,
   enrolledCount,
   localEnrolledIds,
+  localBatches = [],
   onLoginSuccess,
   onSyncNow,
   onLogout
@@ -163,49 +165,65 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
     const looksLikePhone = /^\+?[\d\s-]{10,}$/.test(cleanedId);
     const extractedDigits = looksLikePhone ? cleanedId.replace(/\D+/g, '') : '';
-    const effectiveUserId = looksLikePhone ? extractedDigits : cleanedId;
+    const effectiveEmail = !looksLikePhone && cleanedId.includes('@') ? cleanedId.toLowerCase() : '';
+    const effectiveUserId = looksLikePhone ? extractedDigits : effectiveEmail || cleanedId;
     const effectiveMobile = looksLikePhone ? extractedDigits : '';
     const derivedName = looksLikePhone
       ? undefined
-      : cleanedId.includes('@')
-      ? cleanedId.split('@')[0]
+      : effectiveEmail
+      ? effectiveEmail.split('@')[0]
       : cleanedId;
 
     setLoggingInPassword(true);
     setStatus({ type: 'info', msg: 'Signing in and syncing your batches...' });
     try {
-      const [syncRes, batchesRes] = await Promise.all([
-        fetch('/api/user/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userId: effectiveUserId,
-            mobile: effectiveMobile,
-            firstName: derivedName || '',
-            enrolledIds: localEnrolledIds
-          })
-        }),
-        fetch(`/api/batches?user_id=${encodeURIComponent(effectiveUserId)}&refresh=1`, {
-          cache: 'no-store'
-        }).catch(() => null)
-      ]);
+      const loginRes = await fetch('/api/auth/password_login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          loginId: cleanedId,
+          userId: effectiveUserId,
+          mobile: effectiveMobile,
+          email: effectiveEmail,
+          password: cleanedPassword,
+          firstName: derivedName || '',
+          localEnrolledIds,
+          localBatches
+        })
+      });
 
-      const syncData = (await syncRes.json().catch(() => ({}))) as {
+      const loginData = (await loginRes.json().catch(() => ({}))) as {
         success?: boolean;
+        msg?: string;
+        error?: string;
+        session?: UserSession;
         enrolledIds?: string[];
         syncedBatches?: Batch[];
-        updatedAt?: string;
-        error?: string;
+        catalogBatches?: Batch[];
       };
 
-      if (!syncRes.ok || !syncData.success) {
-        setStatus({ type: 'error', msg: syncData.error || 'Could not sign in right now.' });
+      if (!loginRes.ok || !loginData.success || !loginData.session) {
+        setStatus({ type: 'error', msg: loginData.msg || loginData.error || 'Could not sign in right now.' });
         return;
       }
 
-      let catalogBatches: Batch[] | undefined;
+      // Trigger immediate batch fetch for this account to guarantee the latest catalog & user batches
+      let fetchedCatalog: Batch[] | undefined = Array.isArray(loginData.catalogBatches)
+        ? loginData.catalogBatches
+        : undefined;
       let fetchedUserBatches: Batch[] = [];
       let fetchedEnrolledIds: string[] = [];
+
+      const batchesRes = await fetch(
+        `/api/batches?user_id=${encodeURIComponent(loginData.session.userId)}&refresh=1`,
+        {
+          cache: 'no-store',
+          headers: loginData.session.sessionId
+            ? { 'X-Session-Id': loginData.session.sessionId }
+            : {}
+        }
+      ).catch(() => null);
+
       if (batchesRes && batchesRes.ok) {
         const bData = (await batchesRes.json().catch(() => null)) as {
           new?: Batch[];
@@ -214,40 +232,33 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           enrolledIds?: string[];
         } | null;
         if (bData) {
-          catalogBatches = [...(bData.new || []), ...(bData.old || [])];
+          const freshList = [...(bData.new || []), ...(bData.old || [])];
+          if (freshList.length > 0) fetchedCatalog = freshList;
           if (Array.isArray(bData.userBatches)) fetchedUserBatches = bData.userBatches;
           if (Array.isArray(bData.enrolledIds)) fetchedEnrolledIds = bData.enrolledIds;
         }
       }
 
-      const nextSession: UserSession = {
-        sessionId: '',
-        userId: effectiveUserId,
-        mobile: effectiveMobile,
-        firstName: derivedName,
-        syncedAt: syncData.updatedAt || new Date().toISOString()
-      };
-
       const mergedEnrolled = Array.from(
         new Set([
           ...localEnrolledIds,
-          ...(Array.isArray(syncData.enrolledIds) ? syncData.enrolledIds : []),
+          ...(Array.isArray(loginData.enrolledIds) ? loginData.enrolledIds : []),
           ...fetchedEnrolledIds
         ])
       );
       const mergedSyncedMap = new Map<string, Batch>();
       for (const b of [
-        ...(Array.isArray(syncData.syncedBatches) ? syncData.syncedBatches : []),
+        ...(Array.isArray(loginData.syncedBatches) ? loginData.syncedBatches : []),
         ...fetchedUserBatches
       ]) {
         if (b?.id) mergedSyncedMap.set(String(b.id), b);
       }
 
       onLoginSuccess({
-        session: nextSession,
+        session: loginData.session,
         enrolledIds: mergedEnrolled,
         syncedBatches: Array.from(mergedSyncedMap.values()),
-        catalogBatches
+        catalogBatches: fetchedCatalog
       });
 
       setPassword('');

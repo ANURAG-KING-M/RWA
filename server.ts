@@ -192,6 +192,7 @@ interface UserAccountRecord {
   accountKey: string;
   userId: string;
   mobile: string;
+  email?: string;
   firstName: string;
   token: string;
   enrolledIds: string[];
@@ -204,6 +205,7 @@ interface SessionRecord {
   accountKey: string;
   userId: string;
   mobile: string;
+  email?: string;
   firstName: string;
   token: string;
   createdAt: string;
@@ -539,12 +541,72 @@ function upsertBatchesInPublicFile(
   return finalList.map(formatBatchForClient);
 }
 
-function getAccountKey(userId?: string, mobile?: string): string {
+function getAccountKey(userId?: string, mobile?: string, email?: string): string {
   const uid = String(userId || '').trim();
-  if (uid) return `uid:${uid}`;
+  if (uid) return `uid:${uid.includes('@') ? uid.toLowerCase() : uid}`;
+  const em = String(email || '').trim().toLowerCase();
+  if (em) return `uid:${em}`;
   const mob = String(mobile || '').replace(/\D+/g, '').trim();
   return mob ? `mob:${mob}` : '';
 }
+
+function findAccountRecord(params: {
+  accountKey?: string;
+  userId?: string;
+  mobile?: string;
+  email?: string;
+}): UserAccountRecord | null {
+  const { accountKey, userId, mobile, email } = params;
+  if (accountKey && userStore.accounts[accountKey]) {
+    return userStore.accounts[accountKey];
+  }
+  const cleanUid = String(userId || '').trim().toLowerCase();
+  const cleanEmail = String(email || (cleanUid.includes('@') ? cleanUid : '')).trim().toLowerCase();
+  const cleanMob = String(mobile || '').replace(/\D+/g, '').trim();
+
+  for (const acc of Object.values(userStore.accounts)) {
+    if (cleanUid && String(acc.userId || '').trim().toLowerCase() === cleanUid) return acc;
+    if (cleanEmail && String(acc.email || '').trim().toLowerCase() === cleanEmail) return acc;
+    if (cleanMob && String(acc.mobile || '').replace(/\D+/g, '').trim() === cleanMob) return acc;
+  }
+  return null;
+}
+
+const COMBO_SUB_BATCH_MAP: Record<string, string[]> = {
+  // ⚔️ प्रहार COMBO BATCH (By Team Vidyagram) 🏆
+  '6ad5fa05308a95d039c346d7': [
+    '6ad5f9ce308a95d039c32feb',
+    '6ad5f9d1308a95d039c3313f',
+    '6ad5f9d7308a95d039c33405',
+    '6ad5fa0d308a95d039c347e3',
+    '6ad5f9ea308a95d039c33b8c',
+    '6ad5f9e8308a95d039c33a7b',
+    '6ad5f9d4308a95d039c332e4'
+  ],
+  // ⚔️ प्रहार 2.0 COMBO BATCH (By Team Vidyagram) 🏆
+  '6af226e8575079017e4f82b5': [
+    '6ad5fa17308a95d039c34fcd',
+    '6ad5fa18308a95d039c350bc',
+    '6ad5fa1a308a95d039c3521f',
+    '6ad5fa25308a95d039c35407',
+    '6ad5fc155d6ddda93f0f52ec'
+  ],
+  // ⚔️ प्रहार 3.0 Combo Batch (By Team Vidyagram) 🏆
+  '6af226f677293308179d84d1': [
+    '6ad5fa87308a95d039c3810f',
+    '6ad5fa88308a95d039c3816f',
+    '6ad5fa88308a95d039c381d9',
+    '6ad5fa90308a95d039c383fc',
+    '6ad5fa8b308a95d039c382f3',
+    '6ad5fa8c308a95d039c38349'
+  ],
+  // 3 in 1 Mastery Course By Aditya Sir
+  '6af18ccb26cfab8d7c4459ca': [
+    '6ad5fa96308a95d039c387f6',
+    '6ad5fa96308a95d039c38833',
+    '6ad5fa97308a95d039c3886e'
+  ]
+};
 
 function mergeUniqueIds(...groups: Array<Array<string | number> | undefined>): string[] {
   const seen = new Set<string>();
@@ -671,9 +733,15 @@ function resolveSessionFromReq(req: Request): SessionRecord | null {
 
 function resolveEffectiveUserId(req: Request): string {
   const session = resolveSessionFromReq(req);
-  if (session?.userId) return session.userId;
-  const qUser = String(req.query.user_id || req.query.userId || '').trim();
-  return qUser || DEFAULT_USER_ID;
+  const candidate = String(
+    session?.userId || req.query.user_id || req.query.userId || ''
+  ).trim();
+  // Upstream Vidyagram folder/playback endpoints require a 24-char ObjectId userId;
+  // fall back to DEFAULT_USER_ID when the logged-in identifier is an email or mobile string.
+  if (candidate && /^[a-f0-9]{24}$/i.test(candidate)) {
+    return candidate;
+  }
+  return DEFAULT_USER_ID;
 }
 
 async function fetchAllUpstreamBatches(): Promise<NormalizedBatch[]> {
@@ -890,21 +958,32 @@ app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) =
   let userBatches: NormalizedBatch[] = [];
   let userEnrolledIds: string[] = [];
   if (requestedUserId) {
-    const accountKey = getAccountKey(requestedUserId, session?.mobile);
-    const account = userStore.accounts[accountKey];
+    const inferredEmail = requestedUserId.includes('@') ? requestedUserId : session?.email;
+    const accountKey = getAccountKey(requestedUserId, session?.mobile, inferredEmail);
+    const account = findAccountRecord({
+      accountKey,
+      userId: requestedUserId,
+      mobile: session?.mobile,
+      email: inferredEmail
+    });
     const publicIdSet = new Set(publicList.map((b) => String(b.id)));
     const liveUserBatches = await fetchUserSpecificBatches(requestedUserId, session?.token || account?.token);
-    const extraAccountBatches = liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-    userBatches = mergeBatches(account?.syncedBatches, extraAccountBatches);
+    const isFilteredUserList =
+      liveUserBatches.length > 0 && publicList.length > 0 && liveUserBatches.length < publicList.length;
+    const discoveredAccountBatches = isFilteredUserList
+      ? liveUserBatches
+      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
+
+    userBatches = mergeBatches(account?.syncedBatches, discoveredAccountBatches);
     userEnrolledIds = mergeUniqueIds(
       account?.enrolledIds,
-      extraAccountBatches.map((b) => b.id)
+      discoveredAccountBatches.map((b) => b.id)
     );
 
     if (userBatches.length > 0) {
       publicList = upsertBatchesInPublicFile(userBatches);
     }
-    if (account && extraAccountBatches.length > 0) {
+    if (account && discoveredAccountBatches.length > 0) {
       account.syncedBatches = userBatches;
       account.enrolledIds = userEnrolledIds;
       account.updatedAt = new Date().toISOString();
@@ -1107,10 +1186,24 @@ app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
       if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
     }
 
-    // Extract courses from my_courses_response + user-scoped batches.php
+    // Ensure full catalog remains intact with any synced user batches merged in & persisted to public/batches.json
+    let publicCatalog: NormalizedBatch[] = [];
+    try {
+      publicCatalog = await fetchAllUpstreamBatches();
+    } catch {
+      publicCatalog = readPublicBatchesFile().newList.map(formatBatchForClient);
+    }
+    const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
+
+    // Extract courses from my_courses_response + genuinely user-scoped batches from batches.php
     const myCoursesNormalized = normalizeRawCourseItems(payload?.my_courses_response, reverseOldMap);
     const liveUserBatches = await fetchUserSpecificBatches(userId, token);
-    const newlySyncedBatches = mergeBatches(myCoursesNormalized, liveUserBatches);
+    const isFilteredLiveList =
+      liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
+    const discoveredFromBatchesPhp = isFilteredLiveList
+      ? liveUserBatches
+      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
+    const newlySyncedBatches = mergeBatches(myCoursesNormalized, discoveredFromBatchesPhp);
 
     const accountKey = getAccountKey(userId, mobile);
     const existingAccount = userStore.accounts[accountKey];
@@ -1148,11 +1241,6 @@ app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
     userStore.sessions[sessionId] = session;
     saveUserStore();
 
-    // Ensure full catalog remains intact with any synced user batches merged in & persisted to public/batches.json
-    let publicCatalog: NormalizedBatch[] = [];
-    try {
-      publicCatalog = await fetchAllUpstreamBatches();
-    } catch {}
     const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
     const persistedCatalog = toPersist.length > 0
       ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
@@ -1187,18 +1275,27 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   }
 
   const account = userStore.accounts[session.accountKey];
+  const publicCatalog = readPublicBatchesFile().newList;
+  const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
+
   const liveUserBatches = await fetchUserSpecificBatches(session.userId, session.token || account?.token);
-  const mergedSyncedBatches = mergeBatches(account?.syncedBatches, liveUserBatches);
+  const isFilteredLiveList =
+    liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
+  const discoveredAccountBatches = isFilteredLiveList
+    ? liveUserBatches
+    : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
+
+  const mergedSyncedBatches = mergeBatches(account?.syncedBatches, discoveredAccountBatches);
   const mergedEnrolledIds = mergeUniqueIds(
     account?.enrolledIds,
-    liveUserBatches.map((b) => b.id)
+    discoveredAccountBatches.map((b) => b.id)
   );
 
   if (mergedSyncedBatches.length > 0) {
     upsertBatchesInPublicFile(mergedSyncedBatches);
   }
 
-  if (account) {
+  if (account && discoveredAccountBatches.length > 0) {
     account.enrolledIds = mergedEnrolledIds;
     account.syncedBatches = mergedSyncedBatches;
     account.updatedAt = new Date().toISOString();
@@ -1212,12 +1309,13 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
       sessionId: session.sessionId,
       userId: session.userId,
       mobile: session.mobile,
+      email: session.email || account?.email || '',
       firstName: session.firstName,
       token: session.token,
       syncedAt: account?.updatedAt || session.createdAt
     },
     enrolledIds: mergedEnrolledIds,
-    syncedBatches: mergedSyncedBatches
+    syncedBatches: mergedSyncedBatches.map(formatBatchForClient)
   });
 });
 
@@ -1231,22 +1329,160 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   return res.json({ success: true });
 });
 
+// API: Email / ID & Password login with immediate full batch fetch & public/batches.json persistence
+app.post('/api/auth/password_login', async (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const rawLoginId = String(body.loginId || body.userId || body.email || body.mobile || '').trim();
+  const rawPassword = String(body.password || '').trim();
+  if (!rawLoginId || !rawPassword) {
+    return res.status(400).json({ success: false, msg: 'User ID (or Mobile/Email) and Password are required.' });
+  }
+
+  const looksLikePhone = /^\+?[\d\s-]{10,}$/.test(rawLoginId);
+  const effectiveMobile = String(body.mobile || (looksLikePhone ? rawLoginId.replace(/\D+/g, '') : '')).trim();
+  const effectiveEmail = String(
+    body.email || (rawLoginId.includes('@') ? rawLoginId.toLowerCase() : '')
+  ).trim();
+  const effectiveUserId = String(
+    body.userId || (looksLikePhone ? effectiveMobile : effectiveEmail || rawLoginId)
+  ).trim();
+  const derivedName = String(
+    body.firstName ||
+      (looksLikePhone
+        ? ''
+        : effectiveEmail
+        ? effectiveEmail.split('@')[0]
+        : effectiveUserId)
+  ).trim();
+
+  const localEnrolledIds = Array.isArray(body.localEnrolledIds)
+    ? (body.localEnrolledIds as Array<string | number>)
+    : [];
+  const localBatches = normalizeRawCourseItems(body.localBatches);
+
+  try {
+    const existingMatched = findAccountRecord({
+      accountKey: getAccountKey(effectiveUserId, effectiveMobile, effectiveEmail),
+      userId: effectiveUserId,
+      mobile: effectiveMobile,
+      email: effectiveEmail
+    });
+    const accountKey =
+      existingMatched?.accountKey || getAccountKey(effectiveUserId, effectiveMobile, effectiveEmail);
+
+    let publicCatalog: NormalizedBatch[] = [];
+    try {
+      publicCatalog = await fetchAllUpstreamBatches();
+    } catch {
+      publicCatalog = readPublicBatchesFile().newList.map(formatBatchForClient);
+    }
+
+    const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
+    const liveUserBatches = await fetchUserSpecificBatches(
+      effectiveUserId,
+      existingMatched?.token || undefined
+    );
+    const isFilteredUserList =
+      liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
+    const discoveredAccountBatches = isFilteredUserList
+      ? liveUserBatches
+      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
+
+    const mergedEnrolledIds = mergeUniqueIds(
+      existingMatched?.enrolledIds,
+      discoveredAccountBatches.map((b) => b.id),
+      localEnrolledIds
+    );
+    const mergedSyncedBatches = mergeBatches(
+      existingMatched?.syncedBatches,
+      discoveredAccountBatches,
+      localBatches
+    );
+
+    const nowIso = new Date().toISOString();
+    const updatedAccount: UserAccountRecord = {
+      accountKey,
+      userId: existingMatched?.userId || effectiveUserId,
+      mobile: existingMatched?.mobile || effectiveMobile,
+      email: effectiveEmail || existingMatched?.email || '',
+      firstName: derivedName || existingMatched?.firstName || '',
+      token: existingMatched?.token || '',
+      enrolledIds: mergedEnrolledIds,
+      syncedBatches: mergedSyncedBatches,
+      updatedAt: nowIso
+    };
+    userStore.accounts[accountKey] = updatedAccount;
+
+    const sessionId = crypto.randomUUID();
+    const session: SessionRecord = {
+      sessionId,
+      accountKey,
+      userId: updatedAccount.userId,
+      mobile: updatedAccount.mobile,
+      email: updatedAccount.email,
+      firstName: updatedAccount.firstName,
+      token: updatedAccount.token,
+      createdAt: nowIso
+    };
+    userStore.sessions[sessionId] = session;
+    saveUserStore();
+
+    const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
+    const persistedCatalog =
+      toPersist.length > 0
+        ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
+        : readPublicBatchesFile().newList.map(formatBatchForClient);
+    const fullCatalog = mergeBatches(persistedCatalog, mergedSyncedBatches).map(formatBatchForClient);
+
+    return res.json({
+      success: true,
+      session: {
+        sessionId: session.sessionId,
+        userId: session.userId,
+        mobile: session.mobile,
+        email: session.email,
+        firstName: session.firstName,
+        token: session.token,
+        syncedAt: nowIso
+      },
+      enrolledIds: mergedEnrolledIds,
+      syncedBatches: mergedSyncedBatches.map(formatBatchForClient),
+      catalogBatches: fullCatalog
+    });
+  } catch (err: unknown) {
+    const error = err as Error;
+    return res.status(500).json({ success: false, msg: error.message || 'Password login failed' });
+  }
+});
+
 // API: Sync enrolled/saved batches for logged-in user across reloads & login cycles
 app.all('/api/user/sync', (req: Request, res: Response) => {
   const session = resolveSessionFromReq(req);
   const rawUserId = String(session?.userId || req.query.user_id || req.body?.userId || '').trim();
   const rawMobile = String(session?.mobile || req.query.mobile || req.body?.mobile || '').trim();
-  const accountKey = session?.accountKey || getAccountKey(rawUserId, rawMobile);
+  const rawEmail = String(
+    session?.email || req.query.email || req.body?.email || (rawUserId.includes('@') ? rawUserId : '')
+  )
+    .trim()
+    .toLowerCase();
+  const matched = findAccountRecord({
+    accountKey: session?.accountKey || getAccountKey(rawUserId, rawMobile, rawEmail),
+    userId: rawUserId,
+    mobile: rawMobile,
+    email: rawEmail
+  });
+  const accountKey = matched?.accountKey || session?.accountKey || getAccountKey(rawUserId, rawMobile, rawEmail);
 
   if (!accountKey) {
     return res.status(401).json({ success: false, msg: 'Active session or account identifier required' });
   }
 
   const rawFirstName = String(req.body?.firstName || session?.firstName || '').trim();
-  const existing = userStore.accounts[accountKey] || {
+  const existing: UserAccountRecord = matched || {
     accountKey,
     userId: rawUserId,
     mobile: rawMobile,
+    email: rawEmail,
     firstName: rawFirstName,
     token: session?.token || '',
     enrolledIds: [],
@@ -1264,6 +1500,9 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
     if (rawFirstName && !existing.firstName) {
       existing.firstName = rawFirstName;
     }
+    if (rawEmail && !existing.email) {
+      existing.email = rawEmail;
+    }
     existing.enrolledIds = replaceEnrolled
       ? mergeUniqueIds(incomingEnrolled)
       : mergeUniqueIds(existing.enrolledIds, incomingEnrolled);
@@ -1280,7 +1519,7 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
   return res.json({
     success: true,
     enrolledIds: existing.enrolledIds,
-    syncedBatches: existing.syncedBatches,
+    syncedBatches: existing.syncedBatches.map(formatBatchForClient),
     updatedAt: existing.updatedAt
   });
 });
@@ -1295,10 +1534,29 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     return res.status(400).json({ error: 'course_id is required' });
   }
 
-  const courseId = await resolveCourseId(rawCourseId);
-
+  let courseId = await resolveCourseId(rawCourseId);
+  let virtualSubCourseId = '';
   let pathArray: string[] = [];
-  if (rawPathParam) {
+
+  if (parentId && parentId.startsWith('__COURSE__:')) {
+    const remainder = parentId.slice('__COURSE__:'.length);
+    const sepIdx = remainder.indexOf('::');
+    if (sepIdx !== -1) {
+      virtualSubCourseId = remainder.slice(0, sepIdx).trim();
+      const rawSubPath = remainder.slice(sepIdx + 2);
+      try {
+        const parsed = JSON.parse(rawSubPath);
+        if (Array.isArray(parsed)) pathArray = parsed.map(String);
+      } catch {
+        if (rawSubPath) pathArray = [rawSubPath];
+      }
+    } else {
+      virtualSubCourseId = remainder.trim();
+    }
+    if (virtualSubCourseId) {
+      courseId = await resolveCourseId(virtualSubCourseId);
+    }
+  } else if (rawPathParam) {
     try {
       const parsed = JSON.parse(rawPathParam);
       if (Array.isArray(parsed)) pathArray = parsed.map(String);
@@ -1319,7 +1577,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
   }
 
   const effectiveUserId = resolveEffectiveUserId(req);
-  const cacheKey = `folder_${courseId}_${effectiveUserId}_${JSON.stringify(pathArray)}`;
+  const cacheKey = `folder_${courseId}_${effectiveUserId}_${JSON.stringify(pathArray)}_${virtualSubCourseId ? 'v' : 'n'}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL) {
     return res.json(cached.data);
@@ -1407,11 +1665,23 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
       } | null;
     };
 
-    // If a user-specific userId failed or returned unauthorized, retry cleanly with DEFAULT_USER_ID
-    if (json.state && json.state !== 200 && effectiveUserId !== DEFAULT_USER_ID) {
+    const isPayloadEmpty = (d?: typeof json.data) =>
+      !d ||
+      ((!Array.isArray(d.folders) || d.folders.length === 0) &&
+        (!Array.isArray(d.classes) || d.classes.length === 0) &&
+        (!Array.isArray(d.pdfs) || d.pdfs.length === 0));
+
+    // If a user-specific userId failed, returned non-200, or yielded empty data, retry cleanly with DEFAULT_USER_ID
+    if (
+      effectiveUserId !== DEFAULT_USER_ID &&
+      ((json.state && json.state !== 200) || isPayloadEmpty(json.data))
+    ) {
       const fallbackRes = await fetchUpstreamFolder(DEFAULT_USER_ID);
       if (fallbackRes.ok) {
-        json = (await fallbackRes.json()) as typeof json;
+        const fallbackJson = (await fallbackRes.json()) as typeof json;
+        if (!fallbackJson.state || fallbackJson.state === 200 || !isPayloadEmpty(fallbackJson.data)) {
+          json = fallbackJson;
+        }
       }
     }
 
@@ -1433,8 +1703,12 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     for (const folder of folders) {
       if (!folder.name) continue;
       const nextPath = [...currentPath, folder.name];
+      const nextFolderId = virtualSubCourseId
+        ? `__COURSE__:${virtualSubCourseId}::${JSON.stringify(nextPath)}`
+        : JSON.stringify(nextPath);
       items.push({
-        id: JSON.stringify(nextPath),
+        id: nextFolderId,
+        course_id: courseId,
         parent_id: parentId,
         Title: folder.name,
         title: folder.name,
@@ -1444,6 +1718,33 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
         videos_count: folder.videos ?? 0,
         files_count: folder.pdfs ?? 0
       });
+    }
+
+    // Combo / bundle fallback: if root of a combo batch is empty on upstream, expose its constituent batches as subject folders
+    if (
+      !virtualSubCourseId &&
+      pathArray.length === 0 &&
+      isPayloadEmpty(folderData) &&
+      COMBO_SUB_BATCH_MAP[courseId]
+    ) {
+      const { newList } = readPublicBatchesFile();
+      const byId = new Map(newList.map((b) => [String(b.id), b]));
+      for (const subId of COMBO_SUB_BATCH_MAP[courseId]) {
+        const subBatch = byId.get(subId);
+        const subTitle = subBatch?.title || `Subject Batch (${subId.slice(-6).toUpperCase()})`;
+        items.push({
+          id: `__COURSE__:${subId}`,
+          course_id: subId,
+          parent_id: parentId,
+          Title: subTitle,
+          title: subTitle,
+          material_type: 'FOLDER',
+          type: 'FOLDER',
+          thumbnail: formatThumbForClient(subBatch?.thumbnail || ''),
+          videos_count: 0,
+          files_count: 0
+        });
+      }
     }
 
     // 2. Classes / Video Lectures
@@ -1560,10 +1861,10 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
   }
 
   try {
-    const fetchFolderJson = async (pathArr: string[]) => {
+    const fetchFolderJson = async (targetCourseId: string, pathArr: string[]) => {
       const q = new URLSearchParams({
         action: 'folder',
-        courseId,
+        courseId: targetCourseId,
         userId: effectiveUserId
       });
       if (pathArr.length > 0) q.set('path', JSON.stringify(pathArr));
@@ -1573,42 +1874,76 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
         r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
       }
       if (!r.ok) return null;
-      return (await r.json()) as {
+      const parsed = (await r.json()) as {
         state?: number;
         data?: {
           folders?: Array<{ name?: string }>;
           classes?: Array<Record<string, unknown>>;
         };
       };
+      if (
+        effectiveUserId !== DEFAULT_USER_ID &&
+        ((parsed.state && parsed.state !== 200) ||
+          (!parsed.data?.folders?.length && !parsed.data?.classes?.length))
+      ) {
+        q.set('userId', DEFAULT_USER_ID);
+        const fb = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
+        if (fb.ok) return (await fb.json()) as typeof parsed;
+      }
+      return parsed;
     };
 
-    const root = await fetchFolderJson([]);
+    const root = await fetchFolderJson(courseId, []);
     const rawClasses: Array<Record<string, unknown>> = [...(root?.data?.classes || [])];
+    let topFolders = (root?.data?.folders || []).slice(0, 12);
+    let subResults: Array<{ targetCourseId: string; name: string; data?: { folders?: Array<{ name?: string }>; classes?: Array<Record<string, unknown>> } } | null> = [];
 
-    const topFolders = (root?.data?.folders || []).slice(0, 12);
-    const subResults = await Promise.all(
-      topFolders.map(async (f) => {
-        if (!f.name) return null;
-        const sub = await fetchFolderJson([f.name]);
-        return { name: f.name, data: sub?.data };
-      })
-    );
+    if (topFolders.length === 0 && rawClasses.length === 0 && COMBO_SUB_BATCH_MAP[courseId]) {
+      const subRoots = await Promise.all(
+        COMBO_SUB_BATCH_MAP[courseId].slice(0, 6).map(async (subCid) => {
+          const subRoot = await fetchFolderJson(subCid, []);
+          return { subCid, data: subRoot?.data };
+        })
+      );
+      const subTargets: Array<{ targetCourseId: string; name: string }> = [];
+      for (const sr of subRoots) {
+        if (!sr.data) continue;
+        if (Array.isArray(sr.data.classes)) rawClasses.push(...sr.data.classes);
+        for (const f of (sr.data.folders || []).slice(0, 2)) {
+          if (f.name) subTargets.push({ targetCourseId: sr.subCid, name: f.name });
+        }
+      }
+      subResults = await Promise.all(
+        subTargets.slice(0, 10).map(async (t) => {
+          const sub = await fetchFolderJson(t.targetCourseId, [t.name]);
+          return { targetCourseId: t.targetCourseId, name: t.name, data: sub?.data };
+        })
+      );
+    } else {
+      subResults = await Promise.all(
+        topFolders.map(async (f) => {
+          if (!f.name) return null;
+          const sub = await fetchFolderJson(courseId, [f.name]);
+          return { targetCourseId: courseId, name: f.name, data: sub?.data };
+        })
+      );
+    }
 
-    const nestedTargets: Array<[string, string]> = [];
+    const nestedTargets: Array<{ targetCourseId: string; path: [string, string] }> = [];
     for (const sub of subResults) {
       if (!sub?.data) continue;
       if (Array.isArray(sub.data.classes) && sub.data.classes.length > 0) {
         rawClasses.push(...sub.data.classes);
       } else if (Array.isArray(sub.data.folders) && sub.data.folders.length > 0) {
         for (const nf of sub.data.folders.slice(0, 3)) {
-          if (nf.name) nestedTargets.push([sub.name, nf.name]);
+          if (nf.name) nestedTargets.push({ targetCourseId: sub.targetCourseId, path: [sub.name, nf.name] });
         }
       }
     }
 
     if (nestedTargets.length > 0) {
       const nestedResults = await Promise.all(
-        nestedTargets.slice(0, 10).map((p) => fetchFolderJson(p))
+        nestedTargets.slice(0, 10).map((t) => fetchFolderJson(t.targetCourseId, t.path))
       );
       for (const nr of nestedResults) {
         if (nr?.data?.classes) {
@@ -1756,40 +2091,64 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
   }
 
   try {
-    const targetUrl = `${UPSTREAM_BASE}/play.php?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}`;
-    const upstream = await fetch(targetUrl, { headers: UPSTREAM_HEADERS });
-
-    if (!upstream.ok) {
-      throw new Error(`Upstream returned ${upstream.status}`);
-    }
-
-    const json = (await upstream.json()) as {
-      state?: number;
-      msg?: string;
-      title?: string;
-      name?: string;
-      url?: string;
-      data?: {
-        url?: string;
+    const tryPlayPhp = async (cid: string) => {
+      const targetUrl = `${UPSTREAM_BASE}/play.php?course_id=${encodeURIComponent(cid)}&video_id=${encodeURIComponent(videoId)}`;
+      const r = await fetch(targetUrl, { headers: UPSTREAM_HEADERS });
+      if (!r.ok) return { ok: false as const, status: r.status, json: null };
+      const j = (await r.json().catch(() => null)) as {
+        state?: number;
+        msg?: string;
         title?: string;
         name?: string;
-        videoUrl?: string;
+        url?: string;
+        streamUrl?: string;
+        stream_url?: string;
         hlsUrl?: string;
         playbackUrl?: string;
-      };
+        videoUrl?: string;
+        data?: {
+          url?: string;
+          title?: string;
+          name?: string;
+          videoUrl?: string;
+          hlsUrl?: string;
+          playbackUrl?: string;
+          streamUrl?: string;
+          stream_url?: string;
+        };
+      } | null;
+      return { ok: true as const, status: r.status, json: j };
     };
 
+    let attempt = await tryPlayPhp(courseId);
+    if ((!attempt.ok || !attempt.json || (attempt.json.state && attempt.json.state !== 200)) && rawCourseId !== courseId) {
+      attempt = await tryPlayPhp(rawCourseId);
+    }
+
+    if (!attempt.ok || !attempt.json) {
+      throw new Error(`Upstream returned ${attempt.status}`);
+    }
+
+    const json = attempt.json;
     if (json.state && json.state !== 200) {
       throw new Error(json.msg || `Video stream unavailable (${json.state})`);
     }
 
-    const streamUrl =
+    const streamUrl = String(
       json.data?.url ||
-      json.data?.hlsUrl ||
-      json.data?.playbackUrl ||
-      json.data?.videoUrl ||
-      json.url ||
-      '';
+        json.data?.hlsUrl ||
+        json.data?.playbackUrl ||
+        json.data?.videoUrl ||
+        json.data?.streamUrl ||
+        json.data?.stream_url ||
+        json.url ||
+        json.hlsUrl ||
+        json.playbackUrl ||
+        json.videoUrl ||
+        json.streamUrl ||
+        json.stream_url ||
+        ''
+    ).trim();
 
     if (!streamUrl) {
       throw new Error('Video stream URL not found');
@@ -1957,14 +2316,28 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range');
 
-    // M3U8 Playlist -> rewrite upstream hlsproxy.php links to local /video?url=
+    // M3U8 Playlist -> rewrite upstream hlsproxy.php and relative segment URLs to local /video?url=
     const isPlaylist = ct.includes('mpegurl') || rawUrl.includes('.m3u8');
     if (isPlaylist) {
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
       let bodyText = await response.text();
       bodyText = bodyText
         .replace(/https?:\/\/vidyagram\.studybeepro\.site\/hlsproxy\.php\?/gi, '/video?')
-        .replace(/\/hlsproxy\.php\?/gi, '/video?');
+        .replace(/\/hlsproxy\.php\?/gi, '/video?')
+        .split(/\r?\n/)
+        .map((line) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('/video?')) {
+            return line;
+          }
+          try {
+            const absUrl = new URL(trimmed, rawUrl).toString();
+            return `/video?url=${encodeURIComponent(absUrl)}`;
+          } catch {
+            return line;
+          }
+        })
+        .join('\n');
       return res.send(bodyText);
     }
 
