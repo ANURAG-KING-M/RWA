@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { Search, X, BookOpen, ChevronDown } from 'lucide-react';
+import { Search, X, BookOpen } from 'lucide-react';
 import { Navbar } from './components/Navbar.tsx';
 import { BatchCard } from './components/BatchCard.tsx';
 import { CourseView } from './components/CourseView.tsx';
@@ -12,29 +12,91 @@ import { VideoPlayerModal } from './components/VideoPlayerModal.tsx';
 import { PdfViewerModal } from './components/PdfViewerModal.tsx';
 import { TelegramModal } from './components/TelegramModal.tsx';
 import { AboutModal } from './components/AboutModal.tsx';
-import type { Batch, ContentItem } from './types.ts';
+import { LoginModal } from './components/LoginModal.tsx';
+import type { Batch, ContentItem, UserSession } from './types.ts';
 import localBatchesData from './data/batches.json';
 
-const ITEMS_PER_PAGE = 12;
+const CATALOG_CACHE_KEY = 'l2rstudy_catalog_cache';
+const ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
+const SESSION_STORAGE_KEY = 'l2rstudy_session';
+
+function mergeBatchLists(...lists: Array<Batch[] | undefined>): Batch[] {
+  const map = new Map<string, Batch>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const id = String(item?.id || '').trim();
+      if (!id) continue;
+      if (!map.has(id)) {
+        map.set(id, { ...item, id });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+function mergeUniqueStrings(...groups: Array<string[] | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const grp of groups) {
+    if (!Array.isArray(grp)) continue;
+    for (const raw of grp) {
+      const val = String(raw || '').trim();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      out.push(val);
+    }
+  }
+  return out;
+}
 
 export default function App() {
-  // Batches state (fetched live from server, fallback to local JSON only if offline)
-  const [batches, setBatches] = useState<Batch[]>([]);
-  const [loadingBatches, setLoadingBatches] = useState<boolean>(true);
+  // Batches state (seeded from local catalog cache if available, then refreshed from server)
+  const [batches, setBatches] = useState<Batch[]>(() => {
+    try {
+      const cached = localStorage.getItem(CATALOG_CACHE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as Batch[];
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+  const [loadingBatches, setLoadingBatches] = useState<boolean>(() => {
+    try {
+      const cached = localStorage.getItem(CATALOG_CACHE_KEY);
+      const parsed = cached ? JSON.parse(cached) : [];
+      return !(Array.isArray(parsed) && parsed.length > 0);
+    } catch {
+      return true;
+    }
+  });
 
   // Tabs: 'new' (all batches) or 'wishlist' (enrolled batches)
   const [currentTab, setCurrentTab] = useState<'new' | 'wishlist'>('new');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [displayedCount, setDisplayedCount] = useState<number>(ITEMS_PER_PAGE);
 
-  // Enrolled list (persisted in localStorage)
+  // Enrolled list (persisted in localStorage & synced to backend when logged in)
   const [enrolledIds, setEnrolledIds] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('l2rstudy_enrolled') || localStorage.getItem('gbstudy_enrolled') || localStorage.getItem('studybee_wishlist');
-      return saved ? JSON.parse(saved).map(String) : [];
+      const saved =
+        localStorage.getItem(ENROLLED_STORAGE_KEY) ||
+        localStorage.getItem('gbstudy_enrolled') ||
+        localStorage.getItem('studybee_wishlist');
+      return saved ? mergeUniqueStrings(JSON.parse(saved).map(String)) : [];
     } catch {
       return [];
+    }
+  });
+
+  // Active user session (persisted in localStorage)
+  const [session, setSession] = useState<UserSession | null>(() => {
+    try {
+      const saved = localStorage.getItem(SESSION_STORAGE_KEY);
+      return saved ? (JSON.parse(saved) as UserSession) : null;
+    } catch {
+      return null;
     }
   });
 
@@ -47,56 +109,273 @@ export default function App() {
   const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
   const [showTelegramModal, setShowTelegramModal] = useState<boolean>(false);
   const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
+  const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
 
-  // Fetch dynamic batches on mount
-  useEffect(() => {
-    async function loadBatches() {
-      setLoadingBatches(true);
+  const persistEnrolledLocal = (ids: string[]) => {
+    try {
+      localStorage.setItem(ENROLLED_STORAGE_KEY, JSON.stringify(ids));
+    } catch {}
+  };
+
+  const persistCatalogLocal = (list: Batch[]) => {
+    if (list.length === 0) return;
+    try {
+      localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(list));
+    } catch {}
+  };
+
+  const fetchAndMergeBatches = React.useCallback(
+    async (activeSession?: UserSession | null) => {
       try {
-        const res = await fetch('/api/batches');
+        const params = new URLSearchParams();
+        if (activeSession?.userId) params.set('user_id', activeSession.userId);
+        const query = params.toString() ? `?${params.toString()}` : '';
+        const headers: Record<string, string> = {};
+        if (activeSession?.sessionId) headers['X-Session-Id'] = activeSession.sessionId;
+
+        const res = await fetch(`/api/batches${query}`, { cache: 'no-store', headers });
         if (res.ok) {
           const data = await res.json();
-          const list = [...(data.new || []), ...(data.old || [])];
-          if (list.length > 0) {
-            setBatches(list);
+          const rawList = Array.isArray(data)
+            ? data
+            : [
+                ...(data.new || []),
+                ...(data.old || []),
+                ...(data.data || []),
+                ...(data.courses || [])
+              ];
+          const fetched = mergeBatchLists(rawList);
+          if (fetched.length > 0) {
+            setBatches((prev) => {
+              const merged = mergeBatchLists(fetched, prev.filter((p) => !fetched.some((f) => String(f.id) === String(p.id))));
+              persistCatalogLocal(merged);
+              return merged;
+            });
             return;
           }
         }
-        setBatches((localBatchesData.new || []) as Batch[]);
+        setBatches((prev) => (prev.length > 0 ? prev : ((localBatchesData.new || []) as Batch[])));
       } catch (err) {
-        console.warn('Using local batches data:', err);
-        setBatches((localBatchesData.new || []) as Batch[]);
+        console.warn('Using cached/local batches data:', err);
+        setBatches((prev) => (prev.length > 0 ? prev : ((localBatchesData.new || []) as Batch[])));
       } finally {
         setLoadingBatches(false);
       }
+    },
+    []
+  );
+
+  // Restore session & fetch full catalog on mount
+  useEffect(() => {
+    let cancelled = false;
+
+    async function init() {
+      const currentSess = session;
+      if (currentSess?.sessionId) {
+        try {
+          const sessRes = await fetch(
+            `/api/auth/session?session_id=${encodeURIComponent(currentSess.sessionId)}`,
+            {
+              cache: 'no-store',
+              headers: { 'X-Session-Id': currentSess.sessionId }
+            }
+          );
+          if (!cancelled && sessRes.ok) {
+            const sessData = (await sessRes.json()) as {
+              session?: UserSession;
+              enrolledIds?: string[];
+              syncedBatches?: Batch[];
+            };
+            if (sessData.session) {
+              setSession(sessData.session);
+              try {
+                localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessData.session));
+              } catch {}
+            }
+            if (Array.isArray(sessData.enrolledIds) && sessData.enrolledIds.length > 0) {
+              setEnrolledIds((prev) => {
+                const merged = mergeUniqueStrings(prev, sessData.enrolledIds);
+                persistEnrolledLocal(merged);
+                return merged;
+              });
+            }
+            if (Array.isArray(sessData.syncedBatches) && sessData.syncedBatches.length > 0) {
+              setBatches((prev) => {
+                const merged = mergeBatchLists(prev, sessData.syncedBatches);
+                persistCatalogLocal(merged);
+                return merged;
+              });
+            }
+          } else if (!cancelled && sessRes.status === 401) {
+            // Session expired on server; re-sync lazily via user_id without clearing catalog or enrolled list
+            try {
+              const syncRes = await fetch(
+                `/api/user/sync?user_id=${encodeURIComponent(currentSess.userId)}&mobile=${encodeURIComponent(currentSess.mobile || '')}`
+              );
+              if (syncRes.ok) {
+                const syncData = (await syncRes.json()) as {
+                  enrolledIds?: string[];
+                  syncedBatches?: Batch[];
+                };
+                if (Array.isArray(syncData.enrolledIds)) {
+                  setEnrolledIds((prev) => {
+                    const merged = mergeUniqueStrings(prev, syncData.enrolledIds);
+                    persistEnrolledLocal(merged);
+                    return merged;
+                  });
+                }
+                if (Array.isArray(syncData.syncedBatches)) {
+                  setBatches((prev) => {
+                    const merged = mergeBatchLists(prev, syncData.syncedBatches);
+                    persistCatalogLocal(merged);
+                    return merged;
+                  });
+                }
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+
+      if (!cancelled) {
+        await fetchAndMergeBatches(currentSess);
+      }
     }
-    loadBatches();
+
+    init();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync URL search params with active batch (support direct links & browser back)
+  // Sync URL search params with active batch (support direct links & browser back/forward)
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const idParam = params.get('id') || params.get('courseId');
-    if (idParam && batches.length > 0) {
-      const found = batches.find(
-        (b) => String(b.id) === String(idParam) || (b.oldId && String(b.oldId) === String(idParam))
-      );
-      if (found) setActiveBatch(found);
-    }
+    const syncFromUrl = () => {
+      const params = new URLSearchParams(window.location.search);
+      const idParam = params.get('id') || params.get('courseId');
+      if (idParam && batches.length > 0) {
+        const found = batches.find(
+          (b) => String(b.id) === String(idParam) || (b.oldId && String(b.oldId) === String(idParam))
+        );
+        if (found) setActiveBatch(found);
+      } else if (!idParam) {
+        setActiveBatch(null);
+      }
+    };
+    syncFromUrl();
+    window.addEventListener('popstate', syncFromUrl);
+    return () => window.removeEventListener('popstate', syncFromUrl);
   }, [batches]);
 
-  // Toggle batch enrollment
+  // Toggle batch enrollment (persisted locally + synced to backend when logged in)
   const handleToggleEnroll = (batchId: string | number) => {
     const idStr = String(batchId);
     setEnrolledIds((prev) => {
       const next = prev.includes(idStr)
         ? prev.filter((id) => id !== idStr)
         : [...prev, idStr];
-      try {
-        localStorage.setItem('l2rstudy_enrolled', JSON.stringify(next));
-      } catch {}
+      persistEnrolledLocal(next);
+
+      if (session?.userId) {
+        const matchedBatch = batches.find((b) => String(b.id) === idStr);
+        fetch('/api/user/sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Id': session.sessionId
+          },
+          body: JSON.stringify({
+            sessionId: session.sessionId,
+            userId: session.userId,
+            mobile: session.mobile,
+            enrolledIds: next,
+            replaceEnrolled: true,
+            batches: matchedBatch ? [matchedBatch] : []
+          })
+        }).catch(() => {});
+      }
+
       return next;
     });
+  };
+
+  // Login / Sync / Logout handlers (preserving full catalog and saved batches across cycles)
+  const handleLoginSuccess = (payload: {
+    session: UserSession;
+    enrolledIds: string[];
+    syncedBatches: Batch[];
+    catalogBatches?: Batch[];
+  }) => {
+    setSession(payload.session);
+    try {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload.session));
+    } catch {}
+
+    setEnrolledIds((prev) => {
+      const merged = mergeUniqueStrings(prev, payload.enrolledIds);
+      persistEnrolledLocal(merged);
+      return merged;
+    });
+
+    setBatches((prev) => {
+      const merged = mergeBatchLists(payload.catalogBatches, prev, payload.syncedBatches);
+      persistCatalogLocal(merged);
+      return merged;
+    });
+  };
+
+  const handleSyncNow = async () => {
+    if (!session) return;
+    const res = await fetch('/api/user/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Id': session.sessionId
+      },
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        userId: session.userId,
+        mobile: session.mobile,
+        enrolledIds
+      })
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { enrolledIds?: string[]; syncedBatches?: Batch[] };
+      setEnrolledIds((prev) => {
+        const merged = mergeUniqueStrings(prev, data.enrolledIds);
+        persistEnrolledLocal(merged);
+        return merged;
+      });
+      if (Array.isArray(data.syncedBatches) && data.syncedBatches.length > 0) {
+        setBatches((prev) => {
+          const merged = mergeBatchLists(prev, data.syncedBatches);
+          persistCatalogLocal(merged);
+          return merged;
+        });
+      }
+    }
+    await fetchAndMergeBatches(session);
+  };
+
+  const handleLogout = async () => {
+    if (session?.sessionId) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Id': session.sessionId
+          },
+          body: JSON.stringify({ sessionId: session.sessionId })
+        });
+      } catch {}
+    }
+    setSession(null);
+    try {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {}
+    // Keep full catalog & enrolled list intact without clearing or breaking the catalog view
   };
 
   // Open batch
@@ -183,8 +462,6 @@ export default function App() {
     return list;
   }, [batches, currentTab, selectedCategory, searchQuery, enrolledIds]);
 
-  const displayedBatches = filteredBatches.slice(0, displayedCount);
-
   // Video Playlist handlers
   const handlePlayVideo = (videoItem: ContentItem, playlist: ContentItem[]) => {
     setActiveVideo({ item: videoItem, playlist });
@@ -216,22 +493,21 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col font-sans page-bg text-zinc-100">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans page-bg text-zinc-100">
       {/* Top Navbar (home view only; CourseView renders its own batch header) */}
       {!activeBatch && (
         <Navbar
           currentTab={currentTab}
           onSelectTab={(tab) => {
             setCurrentTab(tab);
-            setDisplayedCount(ITEMS_PER_PAGE);
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           enrolledCount={enrolledIds.length}
           totalBatchCount={batches.length}
-          onOpenTelegramModal={() => setShowTelegramModal(true)}
           onGoHome={handleBackToHome}
           isInsideCourse={false}
-          onOpenAboutModal={() => setShowAboutModal(true)}
+          session={session}
+          onOpenLoginModal={() => setShowLoginModal(true)}
         />
       )}
 
@@ -239,21 +515,22 @@ export default function App() {
       <main
         className={
           activeBatch
-            ? 'flex-1 w-full relative z-10 pb-16'
-            : 'flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 relative z-10 pb-16'
+            ? 'flex-1 w-full min-w-0 relative z-10 pb-16'
+            : 'flex-1 w-full min-w-0 max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-6 relative z-10 pb-16'
         }
       >
         {activeBatch ? (
           /* Single Batch / Course Content View */
           <CourseView
             batch={activeBatch}
+            userId={session?.userId}
             onBackToHome={handleBackToHome}
             onPlayVideo={handlePlayVideo}
             onOpenPdf={(url, title) => setActivePdf({ url, title })}
           />
         ) : (
           /* Batches Directory View */
-          <div>
+          <div className="w-full min-w-0">
             {/* Search Bar */}
             <div className="relative w-full mb-4 group">
               <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-zinc-500 group-focus-within:text-zinc-300 transition-colors">
@@ -265,7 +542,6 @@ export default function App() {
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
-                  setDisplayedCount(ITEMS_PER_PAGE);
                 }}
                 className="w-full bg-[#101218] border border-white/[0.08] text-white text-sm rounded-2xl pl-11 pr-11 py-3.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25 focus:bg-[#141720] transition-colors"
               />
@@ -280,14 +556,13 @@ export default function App() {
               )}
             </div>
 
-            {/* Compact Category Filter Strip (only shown when filtering or scrolling categories cleanly) */}
-            <div className="flex items-center gap-2 overflow-x-auto hide-scroll pb-1 mb-5">
+            {/* Compact Category Filter Strip */}
+            <div className="flex items-center md:flex-wrap gap-2 overflow-x-auto hide-scroll pb-1 mb-5 w-full max-w-full">
               {categories.map((cat) => (
                 <button
                   key={cat}
                   onClick={() => {
                     setSelectedCategory(cat);
-                    setDisplayedCount(ITEMS_PER_PAGE);
                   }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                     selectedCategory === cat
@@ -302,17 +577,17 @@ export default function App() {
 
             {/* Batches Grid */}
             {loadingBatches ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-5 w-full">
                 {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
                   <div
                     key={n}
-                    className="h-80 rounded-[20px] bg-[#0d0f15] border border-white/[0.06] skel"
+                    className="h-80 w-full min-w-0 rounded-[20px] bg-[#0d0f15] border border-white/[0.06] skel"
                   />
                 ))}
               </div>
-            ) : displayedBatches.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
-                {displayedBatches.map((batch, index) => (
+            ) : filteredBatches.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-5 w-full">
+                {filteredBatches.map((batch, index) => (
                   <BatchCard
                     key={batch.id}
                     batch={batch}
@@ -355,19 +630,6 @@ export default function App() {
                 )}
               </div>
             )}
-
-            {/* Load More Button */}
-            {displayedCount < filteredBatches.length && (
-              <div className="w-full flex justify-center mt-8 mb-4">
-                <button
-                  onClick={() => setDisplayedCount((prev) => prev + ITEMS_PER_PAGE)}
-                  className="px-6 py-3 bg-[#101218] border border-white/10 hover:border-white/25 rounded-xl text-white font-semibold text-xs sm:text-sm transition-colors flex items-center gap-2"
-                >
-                  <span>Load More Batches</span>
-                  <ChevronDown className="w-4 h-4 text-zinc-400" />
-                </button>
-              </div>
-            )}
           </div>
         )}
       </main>
@@ -408,11 +670,23 @@ export default function App() {
         onClose={() => setShowAboutModal(false)}
       />
 
+      {/* Account / Login & Batch Sync Modal */}
+      <LoginModal
+        isOpen={showLoginModal}
+        onClose={() => setShowLoginModal(false)}
+        session={session}
+        enrolledCount={enrolledIds.length}
+        localEnrolledIds={enrolledIds}
+        onLoginSuccess={handleLoginSuccess}
+        onSyncNow={handleSyncNow}
+        onLogout={handleLogout}
+      />
+
       {/* Minimal Footer */}
-      <footer className="border-t border-white/[0.06] bg-[#06070a] py-6 px-4 sm:px-6 text-zinc-500 text-xs">
+      <footer className="w-full border-t border-white/[0.06] bg-[#06070a] py-6 px-3 sm:px-6 lg:px-8 text-zinc-500 text-xs">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
           <p>© {new Date().getFullYear()} L2R STUDY</p>
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap items-center justify-center sm:justify-end gap-4 sm:gap-5">
             <button
               onClick={() => {
                 setActiveBatch(null);

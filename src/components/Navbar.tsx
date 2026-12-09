@@ -1,33 +1,34 @@
 import React from 'react';
 import { APP_ICON } from '../utils/helpers.ts';
+import type { UserSession } from '../types.ts';
 
 interface NavbarProps {
   currentTab: 'new' | 'wishlist';
   onSelectTab: (tab: 'new' | 'wishlist') => void;
   enrolledCount: number;
   totalBatchCount: number;
-  onOpenTelegramModal: () => void;
   onGoHome: () => void;
   isInsideCourse: boolean;
-  onOpenAboutModal: () => void;
+  session: UserSession | null;
+  onOpenLoginModal: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
   currentTab,
   onSelectTab,
   enrolledCount,
-  onOpenTelegramModal,
   onGoHome,
   isInsideCourse,
-  onOpenAboutModal
+  session,
+  onOpenLoginModal
 }) => {
   return (
-    <header className="sticky top-0 z-40 nav-glass">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
+    <header className="sticky top-0 z-40 w-full nav-glass">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-14 sm:min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         {/* Brand Lockup: App Icon + L2R STUDY */}
         <button
           onClick={onGoHome}
-          className="flex items-center gap-3 text-left focus:outline-none whitespace-nowrap shrink-0"
+          className="flex items-center gap-2.5 sm:gap-3 text-left focus:outline-none whitespace-nowrap shrink-0"
         >
           <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg overflow-hidden bg-white/10 ring-1 ring-white/15 shrink-0">
             <img
@@ -40,17 +41,17 @@ export const Navbar: React.FC<NavbarProps> = ({
               }}
             />
           </div>
-          <span className="font-heading font-bold text-base sm:text-lg tracking-[0.18em] text-[#f3d18d] uppercase whitespace-nowrap shrink-0">
+          <span className="font-heading font-bold text-sm sm:text-lg tracking-[0.14em] sm:tracking-[0.18em] text-[#f3d18d] uppercase whitespace-nowrap shrink-0">
             L2R STUDY
           </span>
         </button>
 
-        {/* Right Nav: Clean single-line links */}
-        <div className="flex items-center gap-4 sm:gap-6 shrink-0">
+        {/* Right Nav: Responsive single/wrapped links */}
+        <nav className="flex items-center flex-wrap justify-end gap-3 sm:gap-6 min-w-0">
           {!isInsideCourse && (
             <button
               onClick={() => onSelectTab(currentTab === 'wishlist' ? 'new' : 'wishlist')}
-              className={`text-xs font-medium tracking-[0.14em] uppercase transition-colors whitespace-nowrap shrink-0 ${
+              className={`text-[11px] sm:text-xs font-medium tracking-[0.1em] sm:tracking-[0.14em] uppercase transition-colors whitespace-nowrap shrink-0 ${
                 currentTab === 'wishlist' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -63,19 +64,17 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
 
           <button
-            onClick={onOpenTelegramModal}
-            className="hidden sm:inline-block text-xs font-medium tracking-[0.14em] uppercase text-zinc-400 hover:text-zinc-200 transition-colors whitespace-nowrap shrink-0"
+            onClick={onOpenLoginModal}
+            className="text-[11px] sm:text-xs font-medium tracking-[0.1em] sm:tracking-[0.14em] uppercase text-zinc-400 hover:text-white transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
           >
-            Telegram
+            {session && (
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+            )}
+            <span className="max-w-[96px] sm:max-w-[140px] truncate">
+              {session ? session.firstName || 'Account' : 'Login'}
+            </span>
           </button>
-
-          <button
-            onClick={onOpenAboutModal}
-            className="text-xs font-semibold tracking-[0.18em] uppercase text-zinc-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
-          >
-            VIDYAGRAM
-          </button>
-        </div>
+        </nav>
       </div>
     </header>
   );

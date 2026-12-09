@@ -23,6 +23,7 @@ import { formatDuration, formatDateTime, TELEGRAM_URL } from '../utils/helpers.t
 
 interface CourseViewProps {
   batch: Batch;
+  userId?: string;
   onBackToHome: () => void;
   onPlayVideo: (videoItem: ContentItem, playlist: ContentItem[]) => void;
   onOpenPdf: (pdfUrl: string, title: string) => void;
@@ -32,6 +33,7 @@ type CourseTab = 'live' | 'content' | 'test';
 
 export const CourseView: React.FC<CourseViewProps> = ({
   batch,
+  userId,
   onBackToHome,
   onPlayVideo,
   onOpenPdf
@@ -56,9 +58,14 @@ export const CourseView: React.FC<CourseViewProps> = ({
     setError(null);
 
     try {
-      const res = await fetch(
-        `/api/folder_contents?course_id=${encodeURIComponent(String(batch.id))}&parent_id=${encodeURIComponent(currentFolder.id)}&start=0`
-      );
+      const params = new URLSearchParams({
+        course_id: String(batch.id),
+        parent_id: currentFolder.id,
+        start: '0'
+      });
+      if (userId) params.set('user_id', userId);
+
+      const res = await fetch(`/api/folder_contents?${params.toString()}`);
       if (!res.ok) throw new Error('Failed to load course contents');
       const json = await res.json();
 
@@ -67,7 +74,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
       } else if (Array.isArray(json)) {
         setItems(json);
       } else {
-        throw new Error(json.message || 'No contents available');
+        setItems([]);
       }
     } catch (err: unknown) {
       const e = err as Error;
@@ -76,12 +83,14 @@ export const CourseView: React.FC<CourseViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [batch.id, currentFolder.id]);
+  }, [batch.id, currentFolder.id, userId]);
 
   const fetchExtras = useCallback(async () => {
     setExtrasLoading(true);
     try {
-      const res = await fetch(`/api/course_extras?course_id=${encodeURIComponent(String(batch.id))}`);
+      const params = new URLSearchParams({ course_id: String(batch.id) });
+      if (userId) params.set('user_id', userId);
+      const res = await fetch(`/api/course_extras?${params.toString()}`);
       if (res.ok) {
         const data = (await res.json()) as CourseExtrasResponse;
         setExtras(data);
@@ -91,7 +100,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
     } finally {
       setExtrasLoading(false);
     }
-  }, [batch.id]);
+  }, [batch.id, userId]);
 
   useEffect(() => {
     setNavigationStack([{ id: '-1', title: batch.title }]);
@@ -140,7 +149,9 @@ export const CourseView: React.FC<CourseViewProps> = ({
   };
 
   const handleShare = () => {
-    navigator.clipboard.writeText(window.location.href);
+    try {
+      navigator.clipboard?.writeText(window.location.href);
+    } catch {}
     setCopiedToast(true);
     setTimeout(() => setCopiedToast(false), 2200);
   };
@@ -280,10 +291,10 @@ export const CourseView: React.FC<CourseViewProps> = ({
   };
 
   return (
-    <div className="w-full min-h-screen bg-[#06070a]">
+    <div className="w-full max-w-full overflow-x-clip min-h-screen bg-[#06070a]">
       {/* Sticky Top Batch Header */}
-      <header className="sticky top-0 z-40 nav-glass">
-        <div className="max-w-4xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-40 w-full nav-glass">
+        <div className="max-w-4xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={handleGoBack}
@@ -323,46 +334,46 @@ export const CourseView: React.FC<CourseViewProps> = ({
         </div>
       </header>
 
-      <div className="max-w-4xl mx-auto px-4 pt-4 pb-24">
+      <div className="max-w-4xl mx-auto px-3 sm:px-4 pt-4 pb-24 w-full min-w-0">
         {/* 3-Tab Segmented Switcher: Live | Content | Test */}
-        <div className="bg-[#0d0f15] border border-white/[0.07] rounded-2xl p-1 grid grid-cols-3 gap-1 mb-5">
+        <div className="bg-[#0d0f15] border border-white/[0.07] rounded-2xl p-1 grid grid-cols-3 gap-1 mb-5 w-full">
           <button
             type="button"
             onClick={() => setActiveTab('live')}
-            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-w-0 py-2.5 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-colors ${
               activeTab === 'live'
                 ? 'bg-[#1a1d26] text-white border border-white/[0.08]'
                 : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
             <Radio className="w-4 h-4 text-rose-500 shrink-0" />
-            <span>Live</span>
+            <span className="truncate">Live</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('content')}
-            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-w-0 py-2.5 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-colors ${
               activeTab === 'content'
                 ? 'bg-[#1a1d26] text-white border border-white/[0.08]'
                 : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
             <Folder className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>Content</span>
+            <span className="truncate">Content</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('test')}
-            className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-w-0 py-2.5 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-colors ${
               activeTab === 'test'
                 ? 'bg-[#1a1d26] text-white border border-white/[0.08]'
                 : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
             <Award className="w-4 h-4 text-blue-400 shrink-0" />
-            <span>Test</span>
+            <span className="truncate">Test</span>
           </button>
         </div>
 
@@ -452,8 +463,8 @@ export const CourseView: React.FC<CourseViewProps> = ({
               </div>
             )}
 
-            {/* Search bar inside subfolders when there are many items */}
-            {(navigationStack.length > 1 || videoItems.length > 0 || pdfItems.length > 0) && !loading && !error && (
+            {/* Search bar when folder has items */}
+            {items.length > 0 && !loading && !error && (
               <div className="relative mb-5">
                 <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-zinc-500">
                   <Search className="w-4 h-4" />
@@ -514,13 +525,30 @@ export const CourseView: React.FC<CourseViewProps> = ({
                     ? `No lectures or notes match "${searchQuery}".`
                     : 'This folder does not contain any materials currently.'}
                 </p>
-                {searchQuery && (
+                {searchQuery ? (
                   <button
                     onClick={() => setSearchQuery('')}
                     className="text-xs text-white font-semibold hover:underline"
                   >
                     Clear Search
                   </button>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      onClick={handleGoBack}
+                      className="px-4 py-2 rounded-xl bg-white text-[#07080c] text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>{navigationStack.length > 1 ? 'Back to Folder' : 'All Batches'}</span>
+                    </button>
+                    <button
+                      onClick={fetchContents}
+                      className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
                 )}
               </div>
             )}

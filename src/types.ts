@@ -7,6 +7,15 @@ export interface Batch {
   tag?: string;
 }
 
+export interface UserSession {
+  sessionId: string;
+  userId: string;
+  mobile: string;
+  firstName?: string;
+  token?: string;
+  syncedAt?: string;
+}
+
 export type MaterialType = 'FOLDER' | 'VIDEO' | 'PDF' | 'NOTES' | 'TEST' | string;
 
 export interface AttachedPdf {

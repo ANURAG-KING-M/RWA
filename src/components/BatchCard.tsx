@@ -42,7 +42,7 @@ export const BatchCard: React.FC<BatchCardProps> = ({
       onClick={() => onOpenBatch(batch)}
       className={`front-card ${
         isWarmAccent ? 'front-card-warm' : 'front-card-cool'
-      } rounded-[20px] p-3.5 sm:p-4 flex flex-col cursor-pointer`}
+      } w-full min-w-0 rounded-[20px] p-3.5 sm:p-4 flex flex-col cursor-pointer`}
     >
       {/* Top Kicker Row */}
       <div className="flex items-center justify-between gap-2 mb-3 px-0.5">
@@ -97,7 +97,7 @@ export const BatchCard: React.FC<BatchCardProps> = ({
       </div>
 
       {/* Centered Clean Batch Title */}
-      <h3 className="text-white font-semibold text-sm sm:text-[15px] leading-snug text-center line-clamp-3 mt-4 mb-4 px-1 flex-1 flex items-center justify-center">
+      <h3 className="w-full text-white font-semibold text-sm sm:text-[15px] leading-snug text-center break-words line-clamp-3 mt-4 mb-4 px-1 flex-1 flex items-center justify-center">
         {batch.title}
       </h3>
 

@@ -7,11 +7,15 @@
     --font-sans: 'Outfit', sans-serif;
   }
 
+  html, body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
   body {
     background-color: #06070a;
     font-family: var(--font-sans);
     color: #f4f4f5;
-    overflow-x: hidden;
     -webkit-tap-highlight-color: transparent;
   }
 

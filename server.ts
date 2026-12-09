@@ -2,6 +2,7 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -15,7 +16,7 @@ app.use(express.json());
 // Enable CORS for all media/API requests
 app.use((_req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   next();
 });
@@ -53,21 +54,50 @@ function extractYoutubeId(raw?: string): string {
   return '';
 }
 
-async function getOldToNewCourseMap(): Promise<Map<string, string>> {
-  const cacheKey = 'old_to_new_map';
+interface UpstreamBatchJsonCourse {
+  oldId?: string | number;
+  newId?: string | null;
+  title?: string;
+  thumbnail?: string;
+}
+
+interface UpstreamBatchItem {
+  id?: string | number;
+  _id?: string | number;
+  courseId?: string | number;
+  course_id?: string | number;
+  name?: string;
+  title?: string;
+  thumbnail?: string;
+  image?: string;
+  banner?: string;
+}
+
+interface NormalizedBatch {
+  id: string;
+  oldId?: string;
+  title: string;
+  thumbnail: string;
+}
+
+async function getUpstreamBatchesJson(): Promise<{
+  map: Map<string, string>;
+  courses: UpstreamBatchJsonCourse[];
+}> {
+  const cacheKey = 'upstream_batches_json';
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL) {
-    return cached.data as Map<string, string>;
+    return cached.data as { map: Map<string, string>; courses: UpstreamBatchJsonCourse[] };
   }
 
   const map = new Map<string, string>();
+  let courses: UpstreamBatchJsonCourse[] = [];
   try {
     const res = await fetch(`${UPSTREAM_BASE}/batches.json`, { headers: UPSTREAM_HEADERS });
     if (res.ok) {
-      const json = (await res.json()) as {
-        courses?: Array<{ oldId?: string | number; newId?: string }>;
-      };
-      for (const c of json.courses || []) {
+      const json = (await res.json()) as { courses?: UpstreamBatchJsonCourse[] };
+      courses = Array.isArray(json.courses) ? json.courses : [];
+      for (const c of courses) {
         if (c.oldId && c.newId) {
           map.set(String(c.oldId).trim(), String(c.newId).trim());
         }
@@ -76,7 +106,14 @@ async function getOldToNewCourseMap(): Promise<Map<string, string>> {
   } catch (err) {
     console.warn('Could not load old->new batch map:', (err as Error).message);
   }
-  cache.set(cacheKey, { time: Date.now(), data: map });
+
+  const result = { map, courses };
+  cache.set(cacheKey, { time: Date.now(), data: result });
+  return result;
+}
+
+async function getOldToNewCourseMap(): Promise<Map<string, string>> {
+  const { map } = await getUpstreamBatchesJson();
   return map;
 }
 
@@ -89,65 +126,627 @@ async function resolveCourseId(rawId: string): Promise<string> {
   return map.get(trimmed) || trimmed;
 }
 
-// API: Live Batches list directly from upstream server
-app.get(['/api/batches', '/batches.json'], async (_req: Request, res: Response) => {
-  const cacheKey = 'live_batches';
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL) {
-    return res.json(cached.data);
+const DATA_DIR = path.join(__dirname, '.data');
+const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
+const CATALOG_CACHE_FILE = path.join(DATA_DIR, 'catalog_cache.json');
+
+interface UserAccountRecord {
+  accountKey: string;
+  userId: string;
+  mobile: string;
+  firstName: string;
+  token: string;
+  enrolledIds: string[];
+  syncedBatches: NormalizedBatch[];
+  updatedAt: string;
+}
+
+interface SessionRecord {
+  sessionId: string;
+  accountKey: string;
+  userId: string;
+  mobile: string;
+  firstName: string;
+  token: string;
+  createdAt: string;
+}
+
+interface PersistedUserStore {
+  accounts: Record<string, UserAccountRecord>;
+  sessions: Record<string, SessionRecord>;
+}
+
+function ensureDataDir() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+  } catch (err) {
+    console.warn('Could not create .data dir:', (err as Error).message);
+  }
+}
+
+function loadUserStore(): PersistedUserStore {
+  try {
+    if (fs.existsSync(USER_STORE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(USER_STORE_FILE, 'utf8')) as Partial<PersistedUserStore>;
+      return {
+        accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
+        sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
+      };
+    }
+  } catch (err) {
+    console.warn('Could not read user store:', (err as Error).message);
+  }
+  return { accounts: {}, sessions: {} };
+}
+
+const userStore: PersistedUserStore = loadUserStore();
+
+function saveUserStore() {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(USER_STORE_FILE, JSON.stringify(userStore, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist user store:', (err as Error).message);
+  }
+}
+
+function saveCatalogCache(list: NormalizedBatch[]) {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(
+      CATALOG_CACHE_FILE,
+      JSON.stringify({ new: list, old: [], total: list.length, updatedAt: new Date().toISOString() }),
+      'utf8'
+    );
+  } catch (err) {
+    console.warn('Could not persist catalog cache:', (err as Error).message);
+  }
+}
+
+function getAccountKey(userId?: string, mobile?: string): string {
+  const uid = String(userId || '').trim();
+  if (uid) return `uid:${uid}`;
+  const mob = String(mobile || '').replace(/\D+/g, '').trim();
+  return mob ? `mob:${mob}` : '';
+}
+
+function mergeUniqueIds(...groups: Array<Array<string | number> | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const grp of groups) {
+    if (!Array.isArray(grp)) continue;
+    for (const raw of grp) {
+      const id = String(raw || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function mergeBatches(...lists: Array<NormalizedBatch[] | undefined>): NormalizedBatch[] {
+  const map = new Map<string, NormalizedBatch>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const id = String(item.id).trim();
+      if (!id) continue;
+      const existing = map.get(id);
+      if (!existing) {
+        map.set(id, {
+          id,
+          oldId: item.oldId,
+          title: item.title,
+          thumbnail: item.thumbnail
+        });
+      } else {
+        map.set(id, {
+          id,
+          oldId: existing.oldId || item.oldId,
+          title: existing.title && !existing.title.startsWith('Vidyagram Batch (') ? existing.title : item.title || existing.title,
+          thumbnail: existing.thumbnail || item.thumbnail
+        });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+function normalizeRawCourseItems(raw: unknown, reverseOldMap?: Map<string, string>): NormalizedBatch[] {
+  let arr: UpstreamBatchItem[] = [];
+  if (Array.isArray(raw)) {
+    arr = raw as UpstreamBatchItem[];
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const candidate = obj.courses || obj.batches || obj.data || obj.list || obj.my_courses || obj.enrolledCourses;
+    if (Array.isArray(candidate)) {
+      arr = candidate as UpstreamBatchItem[];
+    }
+  }
+
+  const out: NormalizedBatch[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as UpstreamBatchItem & { courseName?: string; course_name?: string };
+    const id = String(rec.id || rec._id || rec.courseId || rec.course_id || '').trim();
+    if (!id) continue;
+    const rawTitle = String(rec.name || rec.title || rec.courseName || rec.course_name || '').trim();
+    const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
+    const rawThumb = String(rec.thumbnail || rec.image || rec.banner || '').trim();
+    const proxiedThumb = rawThumb.startsWith('/api/img_proxy') ? rawThumb : wrapImgProxy(rawThumb);
+    out.push({
+      id,
+      oldId: reverseOldMap?.get(id),
+      title,
+      thumbnail: proxiedThumb
+    });
+  }
+  return out;
+}
+
+function resolveSessionFromReq(req: Request): SessionRecord | null {
+  const sessionId = String(
+    req.headers['x-session-id'] ||
+      req.query.session_id ||
+      (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
+      ''
+  ).trim();
+  if (!sessionId) return null;
+  return userStore.sessions[sessionId] || null;
+}
+
+function resolveEffectiveUserId(req: Request): string {
+  const session = resolveSessionFromReq(req);
+  if (session?.userId) return session.userId;
+  const qUser = String(req.query.user_id || req.query.userId || '').trim();
+  return qUser || DEFAULT_USER_ID;
+}
+
+async function fetchAllUpstreamBatches(): Promise<NormalizedBatch[]> {
+  const PAGE_LIMIT = 200;
+  const MAX_PAGES = 25;
+
+  const [{ map: oldMap, courses: jsonCourses }] = await Promise.all([getUpstreamBatchesJson()]);
+
+  const reverseOldMap = new Map<string, string>();
+  for (const [oldId, newId] of oldMap.entries()) {
+    if (!reverseOldMap.has(newId)) {
+      reverseOldMap.set(newId, oldId);
+    }
+  }
+
+  const batchMap = new Map<string, NormalizedBatch>();
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const offset = (page - 1) * PAGE_LIMIT;
+    const params = new URLSearchParams({
+      page: String(page),
+      limit: String(PAGE_LIMIT),
+      offset: String(offset),
+      all: '1'
+    });
+
+    const url = `${UPSTREAM_BASE}/batches.php?${params.toString()}`;
+
+    const phpRes = await fetch(url, { headers: UPSTREAM_HEADERS });
+    if (!phpRes.ok) {
+      if (page === 1) {
+        throw new Error(`Upstream batches.php returned ${phpRes.status}`);
+      }
+      break;
+    }
+
+    const json = (await phpRes.json()) as
+      | UpstreamBatchItem[]
+      | {
+          state?: number;
+          msg?: string;
+          total?: number;
+          totalCount?: number;
+          totalPages?: number;
+          hasMore?: boolean;
+          has_more?: boolean;
+          nextPage?: number | null;
+          data?: UpstreamBatchItem[] | { courses?: UpstreamBatchItem[]; batches?: UpstreamBatchItem[]; list?: UpstreamBatchItem[] };
+          courses?: UpstreamBatchItem[];
+          batches?: UpstreamBatchItem[];
+          results?: UpstreamBatchItem[];
+        };
+
+    const rawItems: UpstreamBatchItem[] = Array.isArray(json)
+      ? json
+      : Array.isArray(json.data)
+      ? json.data
+      : Array.isArray(json.data?.courses)
+      ? json.data.courses
+      : Array.isArray(json.data?.batches)
+      ? json.data.batches
+      : Array.isArray(json.data?.list)
+      ? json.data.list
+      : Array.isArray(json.courses)
+      ? json.courses
+      : Array.isArray(json.batches)
+      ? json.batches
+      : Array.isArray(json.results)
+      ? json.results
+      : [];
+
+    if (rawItems.length === 0) {
+      break;
+    }
+
+    let addedThisPage = 0;
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || item._id || item.courseId || item.course_id || '').trim();
+      if (!id) continue;
+
+      const rawTitle = String(item.name || item.title || '').trim();
+      const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
+      const rawThumb = String(item.thumbnail || item.image || item.banner || '').trim();
+
+      if (!batchMap.has(id)) {
+        batchMap.set(id, {
+          id,
+          oldId: reverseOldMap.get(id),
+          title,
+          thumbnail: wrapImgProxy(rawThumb)
+        });
+        addedThisPage++;
+      }
+    }
+
+    // Stop if upstream returned no new batches (e.g., endpoint ignores pagination and repeats page 1)
+    if (addedThisPage === 0) {
+      break;
+    }
+
+    if (!Array.isArray(json)) {
+      const total = Number(json.total ?? json.totalCount ?? 0);
+      const totalPages = Number(json.totalPages ?? 0);
+      const explicitHasMore = json.hasMore ?? json.has_more;
+
+      if (explicitHasMore === false) break;
+      if (totalPages > 0 && page >= totalPages) break;
+      if (total > 0 && batchMap.size >= total) break;
+      if (explicitHasMore !== true && !json.nextPage && rawItems.length < PAGE_LIMIT) {
+        break;
+      }
+    } else if (rawItems.length < PAGE_LIMIT) {
+      break;
+    }
+  }
+
+  // Merge any additional public courses listed in batches.json not already present from batches.php
+  for (const c of jsonCourses) {
+    const resolvedId = String(c.newId || c.oldId || '').trim();
+    const title = String(c.title || '').trim();
+    if (!resolvedId || !/^[a-f0-9]{24}$/i.test(resolvedId) || !title) continue;
+    if (batchMap.has(resolvedId)) continue;
+
+    batchMap.set(resolvedId, {
+      id: resolvedId,
+      oldId: c.oldId ? String(c.oldId).trim() : undefined,
+      title,
+      thumbnail: wrapImgProxy(c.thumbnail)
+    });
+  }
+
+  return Array.from(batchMap.values());
+}
+
+async function fetchUserSpecificBatches(userId: string): Promise<NormalizedBatch[]> {
+  if (!userId || userId === DEFAULT_USER_ID) return [];
+  try {
+    const oldMap = await getOldToNewCourseMap();
+    const reverseOldMap = new Map<string, string>();
+    for (const [oldId, newId] of oldMap.entries()) {
+      if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
+    }
+    const res = await fetch(
+      `${UPSTREAM_BASE}/batches.php?userId=${encodeURIComponent(userId)}&page=1&limit=200&all=1`,
+      { headers: UPSTREAM_HEADERS }
+    );
+    if (!res.ok) return [];
+    const json = await res.json();
+    return normalizeRawCourseItems(json, reverseOldMap);
+  } catch {
+    return [];
+  }
+}
+
+// API: Live Batches list directly from upstream server (ALL available public batches + optional user sync merge)
+app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) => {
+  const publicCacheKey = 'live_batches_public';
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const session = resolveSessionFromReq(req);
+  const requestedUserId = String(session?.userId || req.query.user_id || '').trim();
+
+  let publicList: NormalizedBatch[] = [];
+  const cached = cache.get(publicCacheKey);
+  if (!forceRefresh && cached && Date.now() - cached.time < CACHE_TTL) {
+    publicList = (cached.data as { new: NormalizedBatch[] }).new || [];
+  } else {
+    try {
+      publicList = await fetchAllUpstreamBatches();
+      if (publicList.length > 0) {
+        cache.set(publicCacheKey, { time: Date.now(), data: { new: publicList, old: [], total: publicList.length } });
+        saveCatalogCache(publicList);
+      }
+    } catch (err: unknown) {
+      const error = err as Error;
+      console.warn('Upstream batches fetch failed, falling back to cached/local:', error.message);
+
+      if (fs.existsSync(CATALOG_CACHE_FILE)) {
+        try {
+          const cachedDisk = JSON.parse(fs.readFileSync(CATALOG_CACHE_FILE, 'utf8')) as { new?: NormalizedBatch[] };
+          if (Array.isArray(cachedDisk.new) && cachedDisk.new.length > 0) {
+            publicList = cachedDisk.new;
+          }
+        } catch {}
+      }
+
+      if (publicList.length === 0) {
+        const localFile = path.join(__dirname, 'src/data/batches.json');
+        if (fs.existsSync(localFile)) {
+          const data = JSON.parse(fs.readFileSync(localFile, 'utf8'));
+          return res.json(data);
+        }
+        return res.status(500).json({ error: 'Failed to fetch batches', message: error.message });
+      }
+    }
+  }
+
+  // Additively merge any synced account batches without ever filtering out public batches
+  let userBatches: NormalizedBatch[] = [];
+  if (requestedUserId) {
+    const account = userStore.accounts[getAccountKey(requestedUserId, session?.mobile)];
+    const liveUserBatches = await fetchUserSpecificBatches(requestedUserId);
+    userBatches = mergeBatches(account?.syncedBatches, liveUserBatches);
+  }
+
+  const merged = mergeBatches(publicList, userBatches);
+  return res.json({ new: merged, old: [], total: merged.length });
+});
+
+// API: Send OTP via Vidyagram auth.php
+app.all('/api/auth/send_otp', async (req: Request, res: Response) => {
+  const mobile = String(req.query.mobile || req.body?.mobile || '').replace(/\D+/g, '').trim();
+  if (!mobile || mobile.length < 10) {
+    return res.status(400).json({ success: false, msg: 'Valid mobile number is required' });
   }
 
   try {
-    const [phpRes, oldMap] = await Promise.all([
-      fetch(`${UPSTREAM_BASE}/batches.php`, { headers: UPSTREAM_HEADERS }),
-      getOldToNewCourseMap()
-    ]);
-
-    if (phpRes.ok) {
-      const json = (await phpRes.json()) as {
-        state?: number;
-        data?: Array<{ id?: string; name?: string; thumbnail?: string }>;
-      };
-
-      const reverseOldMap = new Map<string, string>();
-      for (const [oldId, newId] of oldMap.entries()) {
-        if (!reverseOldMap.has(newId)) {
-          reverseOldMap.set(newId, oldId);
-        }
-      }
-
-      const list = (json.data || [])
-        .filter((item) => item && item.id && item.name && item.name.trim() !== '')
-        .map((item) => {
-          const id = String(item.id).trim();
-          return {
-            id,
-            oldId: reverseOldMap.get(id),
-            title: String(item.name).trim(),
-            thumbnail: wrapImgProxy(item.thumbnail)
-          };
-        });
-
-      if (list.length > 0) {
-        const payload = { new: list, old: [] };
-        cache.set(cacheKey, { time: Date.now(), data: payload });
-        return res.json(payload);
-      }
-    }
-
-    throw new Error('Upstream batches.php returned empty or invalid payload');
+    const upstream = await fetch(
+      `${UPSTREAM_BASE}/auth.php?action=send_otp&mobile=${encodeURIComponent(mobile)}`,
+      { headers: UPSTREAM_HEADERS }
+    );
+    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+    return res.status(upstream.ok ? 200 : upstream.status).json(data);
   } catch (err: unknown) {
     const error = err as Error;
-    console.warn('Upstream batches fetch failed, falling back to local:', error.message);
+    return res.status(502).json({ success: false, msg: error.message || 'Failed to send OTP' });
+  }
+});
 
-    const localFile = path.join(__dirname, 'src/data/batches.json');
-    if (fs.existsSync(localFile)) {
-      const data = JSON.parse(fs.readFileSync(localFile, 'utf8'));
-      return res.json(data);
+// API: Verify Login via Vidyagram auth.php & persist/sync user batches
+app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
+  const mobile = String(req.query.mobile || req.body?.mobile || '').replace(/\D+/g, '').trim();
+  const otp = String(req.query.otp || req.body?.otp || '').trim();
+  const localEnrolledIds = Array.isArray(req.body?.localEnrolledIds)
+    ? (req.body.localEnrolledIds as Array<string | number>)
+    : [];
+
+  if (!mobile || !otp) {
+    return res.status(400).json({ success: false, msg: 'Mobile number and OTP are required' });
+  }
+
+  try {
+    const url = `${UPSTREAM_BASE}/auth.php?action=verify_login&mobile=${encodeURIComponent(mobile)}&otp=${encodeURIComponent(otp)}&logged_in_via=web`;
+    const upstream = await fetch(url, { headers: UPSTREAM_HEADERS });
+    const payload = (await upstream.json().catch(() => ({}))) as {
+      token?: string;
+      user_id?: string;
+      error?: string;
+      login_response?: {
+        data?: {
+          state?: number;
+          msg?: string;
+          data?: {
+            token?: string;
+            user_id?: string;
+            first_name?: string;
+          } | null;
+        };
+      };
+      my_courses_response?: {
+        data?: unknown;
+      };
+    };
+
+    const loginInner = payload?.login_response?.data?.data || {};
+    const token = String(loginInner.token || payload.token || '').trim();
+    const userId = String(loginInner.user_id || payload.user_id || '').trim();
+    const firstName = String(loginInner.first_name || '').trim();
+
+    if (!upstream.ok || (!token && !userId)) {
+      const msg =
+        payload?.login_response?.data?.msg ||
+        payload?.error ||
+        'OTP verification failed';
+      return res.status(upstream.ok ? 401 : upstream.status).json({ success: false, msg, raw: payload });
     }
 
-    res.status(500).json({ error: 'Failed to fetch batches', message: error.message });
+    const oldMap = await getOldToNewCourseMap();
+    const reverseOldMap = new Map<string, string>();
+    for (const [oldId, newId] of oldMap.entries()) {
+      if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
+    }
+
+    // Extract courses from my_courses_response + user-scoped batches.php
+    const myCoursesNormalized = normalizeRawCourseItems(payload?.my_courses_response?.data, reverseOldMap);
+    const liveUserBatches = await fetchUserSpecificBatches(userId);
+    const newlySyncedBatches = mergeBatches(myCoursesNormalized, liveUserBatches);
+
+    const accountKey = getAccountKey(userId, mobile);
+    const existingAccount = userStore.accounts[accountKey];
+
+    const syncedBatchIds = newlySyncedBatches.map((b) => b.id);
+    const mergedEnrolledIds = mergeUniqueIds(
+      existingAccount?.enrolledIds,
+      syncedBatchIds,
+      localEnrolledIds
+    );
+    const mergedSyncedBatches = mergeBatches(existingAccount?.syncedBatches, newlySyncedBatches);
+
+    const nowIso = new Date().toISOString();
+    userStore.accounts[accountKey] = {
+      accountKey,
+      userId,
+      mobile,
+      firstName: firstName || existingAccount?.firstName || '',
+      token: token || existingAccount?.token || '',
+      enrolledIds: mergedEnrolledIds,
+      syncedBatches: mergedSyncedBatches,
+      updatedAt: nowIso
+    };
+
+    const sessionId = crypto.randomUUID();
+    const session: SessionRecord = {
+      sessionId,
+      accountKey,
+      userId,
+      mobile,
+      firstName: userStore.accounts[accountKey].firstName,
+      token: userStore.accounts[accountKey].token,
+      createdAt: nowIso
+    };
+    userStore.sessions[sessionId] = session;
+    saveUserStore();
+
+    // Ensure full catalog remains intact with any synced user batches merged in
+    let publicCatalog: NormalizedBatch[] = [];
+    try {
+      publicCatalog = await fetchAllUpstreamBatches();
+    } catch {}
+    const fullCatalog = mergeBatches(publicCatalog, mergedSyncedBatches);
+
+    return res.json({
+      success: true,
+      session: {
+        sessionId: session.sessionId,
+        userId: session.userId,
+        mobile: session.mobile,
+        firstName: session.firstName,
+        token: session.token,
+        syncedAt: nowIso
+      },
+      enrolledIds: mergedEnrolledIds,
+      syncedBatches: mergedSyncedBatches,
+      catalogBatches: fullCatalog
+    });
+  } catch (err: unknown) {
+    const error = err as Error;
+    return res.status(502).json({ success: false, msg: error.message || 'Login verification failed' });
   }
+});
+
+// API: Restore current session & synced user batches
+app.get('/api/auth/session', async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).json({ success: false, authenticated: false });
+  }
+
+  const account = userStore.accounts[session.accountKey];
+  const liveUserBatches = await fetchUserSpecificBatches(session.userId);
+  const mergedSyncedBatches = mergeBatches(account?.syncedBatches, liveUserBatches);
+  const mergedEnrolledIds = mergeUniqueIds(
+    account?.enrolledIds,
+    liveUserBatches.map((b) => b.id)
+  );
+
+  if (account) {
+    account.enrolledIds = mergedEnrolledIds;
+    account.syncedBatches = mergedSyncedBatches;
+    account.updatedAt = new Date().toISOString();
+    saveUserStore();
+  }
+
+  return res.json({
+    success: true,
+    authenticated: true,
+    session: {
+      sessionId: session.sessionId,
+      userId: session.userId,
+      mobile: session.mobile,
+      firstName: session.firstName,
+      token: session.token,
+      syncedAt: account?.updatedAt || session.createdAt
+    },
+    enrolledIds: mergedEnrolledIds,
+    syncedBatches: mergedSyncedBatches
+  });
+});
+
+// API: Logout (ends session token ONLY; preserves persisted user account batches & public catalog)
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (session) {
+    delete userStore.sessions[session.sessionId];
+    saveUserStore();
+  }
+  return res.json({ success: true });
+});
+
+// API: Sync enrolled/saved batches for logged-in user across reloads & login cycles
+app.all('/api/user/sync', (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  const rawUserId = String(session?.userId || req.query.user_id || req.body?.userId || '').trim();
+  const rawMobile = String(session?.mobile || req.query.mobile || req.body?.mobile || '').trim();
+  const accountKey = session?.accountKey || getAccountKey(rawUserId, rawMobile);
+
+  if (!accountKey) {
+    return res.status(401).json({ success: false, msg: 'Active session or account identifier required' });
+  }
+
+  const existing = userStore.accounts[accountKey] || {
+    accountKey,
+    userId: rawUserId,
+    mobile: rawMobile,
+    firstName: session?.firstName || '',
+    token: session?.token || '',
+    enrolledIds: [],
+    syncedBatches: [],
+    updatedAt: new Date().toISOString()
+  };
+
+  if (req.method === 'POST') {
+    const incomingEnrolled = Array.isArray(req.body?.enrolledIds)
+      ? (req.body.enrolledIds as Array<string | number>)
+      : [];
+    const replaceEnrolled = Boolean(req.body?.replaceEnrolled);
+    const incomingBatches = normalizeRawCourseItems(req.body?.batches);
+
+    existing.enrolledIds = replaceEnrolled
+      ? mergeUniqueIds(incomingEnrolled)
+      : mergeUniqueIds(existing.enrolledIds, incomingEnrolled);
+    existing.syncedBatches = mergeBatches(existing.syncedBatches, incomingBatches);
+    existing.updatedAt = new Date().toISOString();
+    userStore.accounts[accountKey] = existing;
+    saveUserStore();
+  }
+
+  return res.json({
+    success: true,
+    enrolledIds: existing.enrolledIds,
+    syncedBatches: existing.syncedBatches,
+    updatedAt: existing.updatedAt
+  });
 });
 
 // API: Folder contents (Folders, Lectures/Videos, Attached PDFs, Standalone PDFs)
@@ -183,30 +782,40 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     }
   }
 
-  const cacheKey = `folder_${courseId}_${JSON.stringify(pathArray)}`;
+  const effectiveUserId = resolveEffectiveUserId(req);
+  const cacheKey = `folder_${courseId}_${effectiveUserId}_${JSON.stringify(pathArray)}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL) {
     return res.json(cached.data);
   }
 
   try {
-    const query = new URLSearchParams({
-      action: 'folder',
-      courseId,
-      userId: DEFAULT_USER_ID
-    });
-    if (pathArray.length > 0) {
-      query.set('path', JSON.stringify(pathArray));
+    const fetchUpstreamFolder = async (uid: string) => {
+      const query = new URLSearchParams({
+        action: 'folder',
+        courseId,
+        userId: uid
+      });
+      if (pathArray.length > 0) {
+        query.set('path', JSON.stringify(pathArray));
+      }
+      const targetUrl = `${UPSTREAM_BASE}/api.php?${query.toString()}`;
+      return fetch(targetUrl, { headers: UPSTREAM_HEADERS });
+    };
+
+    let upstream = await fetchUpstreamFolder(effectiveUserId);
+    if (!upstream.ok && effectiveUserId !== DEFAULT_USER_ID) {
+      upstream = await fetchUpstreamFolder(DEFAULT_USER_ID);
     }
 
-    const targetUrl = `${UPSTREAM_BASE}/api.php?${query.toString()}`;
-    const upstream = await fetch(targetUrl, { headers: UPSTREAM_HEADERS });
-
     if (!upstream.ok) {
+      if (upstream.status === 404) {
+        return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
+      }
       throw new Error(`Upstream returned ${upstream.status}`);
     }
 
-    const json = (await upstream.json()) as {
+    let json = (await upstream.json()) as {
       state?: number;
       msg?: string;
       data?: {
@@ -259,10 +868,21 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
           updatedAt?: string;
           asset?: { sizeBytes?: number };
         }>;
-      };
+      } | null;
     };
 
+    // If a user-specific userId failed or returned unauthorized, retry cleanly with DEFAULT_USER_ID
+    if (json.state && json.state !== 200 && effectiveUserId !== DEFAULT_USER_ID) {
+      const fallbackRes = await fetchUpstreamFolder(DEFAULT_USER_ID);
+      if (fallbackRes.ok) {
+        json = (await fallbackRes.json()) as typeof json;
+      }
+    }
+
     if (json.state && json.state !== 200) {
+      if (json.state === 404 || /empty|not found|no folder/i.test(json.msg || '')) {
+        return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
+      }
       throw new Error(json.msg || `Upstream state ${json.state}`);
     }
 
@@ -396,7 +1016,8 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
   }
 
   const courseId = await resolveCourseId(rawCourseId);
-  const cacheKey = `extras_${courseId}`;
+  const effectiveUserId = resolveEffectiveUserId(req);
+  const cacheKey = `extras_${courseId}_${effectiveUserId}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < 1000 * 60 * 15) {
     return res.json(cached.data);
@@ -407,10 +1028,14 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
       const q = new URLSearchParams({
         action: 'folder',
         courseId,
-        userId: DEFAULT_USER_ID
+        userId: effectiveUserId
       });
       if (pathArr.length > 0) q.set('path', JSON.stringify(pathArr));
-      const r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
+      let r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
+      if (!r.ok && effectiveUserId !== DEFAULT_USER_ID) {
+        q.set('userId', DEFAULT_USER_ID);
+        r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
+      }
       if (!r.ok) return null;
       return (await r.json()) as {
         state?: number;

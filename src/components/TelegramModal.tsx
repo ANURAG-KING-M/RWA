@@ -10,11 +10,6 @@ interface TelegramModalProps {
 export const TelegramModal: React.FC<TelegramModalProps> = ({ isOpen, onClose }) => {
   if (!isOpen) return null;
 
-  const handleJoin = () => {
-    window.open(TELEGRAM_URL, '_blank', 'noopener,noreferrer');
-    onClose();
-  };
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-black/80 backdrop-blur-md animate-fadeIn">
       {/* Click outside backdrop */}
@@ -75,14 +70,17 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({ isOpen, onClose })
 
         {/* Action Buttons */}
         <div className="flex flex-col sm:flex-row gap-3">
-          <button
-            onClick={handleJoin}
+          <a
+            href={TELEGRAM_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={onClose}
             className="flex-1 py-3.5 px-5 rounded-2xl font-black text-sm text-white bg-blue-600 hover:bg-blue-500 shadow-[0_4px_20px_rgba(37,99,235,0.45)] flex items-center justify-center gap-2 btn-click-effect transition-all"
           >
             <Send className="w-4 h-4" />
             Join Telegram
             <ArrowRight className="w-4 h-4" />
-          </button>
+          </a>
 
           <button
             onClick={onClose}
