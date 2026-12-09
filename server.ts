@@ -17,7 +17,7 @@ app.use(express.json());
 app.use((_req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, OPTIONS');
   next();
 });
 
@@ -39,6 +39,28 @@ function wrapImgProxy(url?: string): string {
   const u = String(url || '').trim();
   if (!u || !/^https?:\/\//i.test(u)) return '';
   return `/api/img_proxy?url=${encodeURIComponent(u)}`;
+}
+
+function unwrapImgProxy(url?: string): string {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  if (u.startsWith('/api/img_proxy')) {
+    try {
+      const parsed = new URL(u, 'http://localhost');
+      const target = parsed.searchParams.get('url');
+      if (target) return target.trim();
+    } catch {}
+  }
+  return u;
+}
+
+function formatThumbForClient(url?: string): string {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  if (u.startsWith('/api/img_proxy') || u.startsWith('/assets/') || u.startsWith('data:image/')) {
+    return u;
+  }
+  return wrapImgProxy(u);
 }
 
 function extractYoutubeId(raw?: string): string {
@@ -78,6 +100,8 @@ interface NormalizedBatch {
   oldId?: string;
   title: string;
   thumbnail: string;
+  category?: string;
+  tag?: string;
 }
 
 async function getUpstreamBatchesJson(): Promise<{
@@ -114,7 +138,14 @@ async function getUpstreamBatchesJson(): Promise<{
 
 async function getOldToNewCourseMap(): Promise<Map<string, string>> {
   const { map } = await getUpstreamBatchesJson();
-  return map;
+  const merged = new Map<string, string>(map);
+  const { newList } = readPublicBatchesFile();
+  for (const item of newList) {
+    if (item.oldId && item.id) {
+      merged.set(String(item.oldId).trim(), String(item.id).trim());
+    }
+  }
+  return merged;
 }
 
 async function resolveCourseId(rawId: string): Promise<string> {
@@ -129,6 +160,33 @@ async function resolveCourseId(rawId: string): Promise<string> {
 const DATA_DIR = path.join(__dirname, '.data');
 const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
 const CATALOG_CACHE_FILE = path.join(DATA_DIR, 'catalog_cache.json');
+const PUBLIC_BATCHES_FILE = path.join(__dirname, 'public', 'batches.json');
+const DIST_BATCHES_FILE = path.join(__dirname, 'dist', 'batches.json');
+const SEED_BATCHES_FILE = path.join(__dirname, 'src', 'data', 'batches.json');
+const EDITED_BATCHES_FILE = path.join(DATA_DIR, 'edited_batches.json');
+let cachedSeedNumericIds: Set<string> | null = null;
+let lastPublicBatchesMtime = 0;
+
+function loadEditedBatchIds(): Set<string> {
+  try {
+    if (fs.existsSync(EDITED_BATCHES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(EDITED_BATCHES_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.map((x) => String(x).trim()).filter(Boolean));
+      }
+    }
+  } catch {}
+  return new Set<string>();
+}
+
+const locallyEditedBatchIds = loadEditedBatchIds();
+
+function saveEditedBatchIds() {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(EDITED_BATCHES_FILE, JSON.stringify(Array.from(locallyEditedBatchIds), null, 2), 'utf8');
+  } catch {}
+}
 
 interface UserAccountRecord {
   accountKey: string;
@@ -205,6 +263,282 @@ function saveCatalogCache(list: NormalizedBatch[]) {
   }
 }
 
+function normalizeBatchTitle(title?: string): string {
+  return String(title || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function getLegacySeedNumericIds(): Set<string> {
+  if (cachedSeedNumericIds) return cachedSeedNumericIds;
+  const set = new Set<string>();
+  try {
+    if (fs.existsSync(SEED_BATCHES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SEED_BATCHES_FILE, 'utf8')) as {
+        new?: Array<{ id?: string | number }>;
+      };
+      for (const item of parsed.new || []) {
+        const idStr = String(item?.id ?? '').trim();
+        if (/^\d+$/.test(idStr)) {
+          set.add(idStr);
+        }
+      }
+    }
+  } catch {}
+  cachedSeedNumericIds = set;
+  return set;
+}
+
+function toStoredBatchRecord(batch: NormalizedBatch): Record<string, unknown> {
+  const storedId: string | number = /^\d+$/.test(batch.id) && batch.id.length <= 12 && !batch.oldId
+    ? Number(batch.id)
+    : batch.id;
+  const record: Record<string, unknown> = {
+    id: storedId,
+    title: batch.title,
+    thumbnail: unwrapImgProxy(batch.thumbnail)
+  };
+  if (batch.oldId) record.oldId = batch.oldId;
+  if (batch.category) record.category = batch.category;
+  if (batch.tag) record.tag = batch.tag;
+  return record;
+}
+
+function formatBatchForClient(batch: NormalizedBatch): NormalizedBatch {
+  return {
+    id: String(batch.id),
+    ...(batch.oldId ? { oldId: batch.oldId } : {}),
+    title: batch.title,
+    thumbnail: formatThumbForClient(batch.thumbnail),
+    ...(batch.category ? { category: batch.category } : {}),
+    ...(batch.tag ? { tag: batch.tag } : {})
+  };
+}
+
+function getPublicBatchesMtime(): number {
+  try {
+    if (fs.existsSync(PUBLIC_BATCHES_FILE)) {
+      return fs.statSync(PUBLIC_BATCHES_FILE).mtimeMs;
+    }
+  } catch {}
+  return 0;
+}
+
+function readPublicBatchesFile(): {
+  newList: NormalizedBatch[];
+  oldList: NormalizedBatch[];
+} {
+  const candidates = [PUBLIC_BATCHES_FILE, DIST_BATCHES_FILE, SEED_BATCHES_FILE];
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+        new?: Array<Record<string, unknown>>;
+        old?: Array<Record<string, unknown>>;
+      };
+      const normalizeList = (arr?: Array<Record<string, unknown>>): NormalizedBatch[] => {
+        if (!Array.isArray(arr)) return [];
+        const out: NormalizedBatch[] = [];
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const id = String(item.id ?? '').trim();
+          const title = String(item.title ?? '').trim();
+          if (!id || !title) continue;
+          const oldId = item.oldId ? String(item.oldId).trim() : undefined;
+          const thumbnail = String(item.thumbnail ?? '').trim();
+          const category = item.category ? String(item.category).trim() : undefined;
+          const tag = item.tag ? String(item.tag).trim() : undefined;
+          out.push({ id, oldId, title, thumbnail, category, tag });
+        }
+        return out;
+      };
+      if (filePath === PUBLIC_BATCHES_FILE) {
+        lastPublicBatchesMtime = getPublicBatchesMtime();
+      }
+      return {
+        newList: normalizeList(parsed.new),
+        oldList: normalizeList(parsed.old)
+      };
+    } catch (err) {
+      console.warn(`Could not read ${filePath}:`, (err as Error).message);
+    }
+  }
+  return { newList: [], oldList: [] };
+}
+
+function writePublicBatchesFile(list: NormalizedBatch[], oldList: NormalizedBatch[] = []) {
+  try {
+    const publicDir = path.dirname(PUBLIC_BATCHES_FILE);
+    if (!fs.existsSync(publicDir)) {
+      fs.mkdirSync(publicDir, { recursive: true });
+    }
+    const payload: Record<string, unknown> = {
+      new: list.map(toStoredBatchRecord)
+    };
+    if (oldList.length > 0) {
+      payload.old = oldList.map(toStoredBatchRecord);
+    }
+    const serialized = `${JSON.stringify(payload, null, 4)}\n`;
+    const tmpFile = `${PUBLIC_BATCHES_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, serialized, 'utf8');
+    fs.renameSync(tmpFile, PUBLIC_BATCHES_FILE);
+    lastPublicBatchesMtime = getPublicBatchesMtime();
+
+    if (fs.existsSync(path.dirname(DIST_BATCHES_FILE))) {
+      try {
+        fs.writeFileSync(DIST_BATCHES_FILE, serialized, 'utf8');
+      } catch {}
+    }
+
+    const clientList = list.map(formatBatchForClient);
+    saveCatalogCache(clientList);
+    cache.set('live_batches_public', {
+      time: Date.now(),
+      data: { new: clientList, old: [], total: clientList.length }
+    });
+  } catch (err) {
+    console.warn('Could not persist public/batches.json:', (err as Error).message);
+  }
+}
+
+function upsertBatchesInPublicFile(
+  incoming: NormalizedBatch[],
+  options: { markCustomEdit?: boolean; prependNew?: boolean; pruneObsoleteSeed?: boolean } = {}
+): NormalizedBatch[] {
+  const { markCustomEdit = false, prependNew = false, pruneObsoleteSeed = false } = options;
+  const { newList: existingList, oldList } = readPublicBatchesFile();
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return existingList.map(formatBatchForClient);
+  }
+
+  const working: NormalizedBatch[] = existingList.map((b) => ({
+    ...b,
+    thumbnail: unwrapImgProxy(b.thumbnail)
+  }));
+  const seedNumericIds = getLegacySeedNumericIds();
+  let changed = false;
+
+  const findIndexForIncoming = (item: NormalizedBatch): number => {
+    const targetId = String(item.id).trim();
+    const targetOldId = item.oldId ? String(item.oldId).trim() : '';
+
+    const exactIdx = working.findIndex(
+      (b) =>
+        b.id === targetId ||
+        (b.oldId && b.oldId === targetId) ||
+        (targetOldId !== '' && (b.id === targetOldId || b.oldId === targetOldId))
+    );
+    if (exactIdx !== -1) return exactIdx;
+
+    if (pruneObsoleteSeed && /^[a-f0-9]{24}$/i.test(targetId)) {
+      const normIncomingTitle = normalizeBatchTitle(item.title);
+      if (normIncomingTitle) {
+        return working.findIndex(
+          (b) =>
+            seedNumericIds.has(b.id) &&
+            /^\d+$/.test(b.id) &&
+            normalizeBatchTitle(b.title) === normIncomingTitle
+        );
+      }
+    }
+    return -1;
+  };
+
+  for (const rawItem of incoming) {
+    if (!rawItem || !rawItem.id || !rawItem.title) continue;
+    const itemId = String(rawItem.id).trim();
+    const itemTitle = String(rawItem.title).trim();
+    const itemThumb = unwrapImgProxy(rawItem.thumbnail);
+    const itemOldId = rawItem.oldId ? String(rawItem.oldId).trim() : undefined;
+    const itemCategory = rawItem.category ? String(rawItem.category).trim() : undefined;
+    const itemTag = rawItem.tag ? String(rawItem.tag).trim() : undefined;
+
+    if (markCustomEdit) {
+      locallyEditedBatchIds.add(itemId);
+    }
+
+    const idx = findIndexForIncoming({
+      id: itemId,
+      oldId: itemOldId,
+      title: itemTitle,
+      thumbnail: itemThumb
+    });
+
+    if (idx === -1) {
+      const newEntry: NormalizedBatch = {
+        id: itemId,
+        ...(itemOldId ? { oldId: itemOldId } : {}),
+        title: itemTitle,
+        thumbnail: itemThumb,
+        ...(itemCategory ? { category: itemCategory } : {}),
+        ...(itemTag ? { tag: itemTag } : {})
+      };
+      if (prependNew) {
+        working.unshift(newEntry);
+      } else {
+        working.push(newEntry);
+      }
+      changed = true;
+    } else {
+      const current = working[idx];
+      const upgradedOldId =
+        current.id !== itemId && /^\d+$/.test(current.id)
+          ? current.id
+          : itemOldId || current.oldId;
+      const isLocallyLocked = !markCustomEdit && locallyEditedBatchIds.has(current.id);
+      if (isLocallyLocked) continue;
+
+      const isPlaceholderTitle = itemTitle.startsWith('Vidyagram Batch (') && !current.title.startsWith('Vidyagram Batch (');
+      const nextTitle = isPlaceholderTitle ? current.title : itemTitle || current.title;
+      const nextThumb = markCustomEdit ? itemThumb : itemThumb || current.thumbnail;
+      const nextCategory = markCustomEdit ? itemCategory ?? current.category : itemCategory || current.category;
+      const nextTag = markCustomEdit ? itemTag ?? current.tag : itemTag || current.tag;
+
+      if (
+        current.id !== itemId ||
+        current.title !== nextTitle ||
+        current.thumbnail !== nextThumb ||
+        (upgradedOldId || undefined) !== (current.oldId || undefined) ||
+        (nextCategory || undefined) !== (current.category || undefined) ||
+        (nextTag || undefined) !== (current.tag || undefined)
+      ) {
+        working[idx] = {
+          id: itemId,
+          ...(upgradedOldId ? { oldId: upgradedOldId } : {}),
+          title: nextTitle,
+          thumbnail: nextThumb,
+          ...(nextCategory ? { category: nextCategory } : {}),
+          ...(nextTag ? { tag: nextTag } : {})
+        };
+        changed = true;
+      }
+    }
+  }
+
+  let finalList = working;
+  if (pruneObsoleteSeed && incoming.length > 0) {
+    const incomingIds = new Set(incoming.map((b) => String(b.id).trim()));
+    const filtered = working.filter((b) => {
+      if (incomingIds.has(b.id)) return true;
+      if (locallyEditedBatchIds.has(b.id)) return true;
+      if (seedNumericIds.has(b.id) && /^\d+$/.test(b.id)) {
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+    finalList = filtered;
+  }
+
+  if (markCustomEdit) {
+    saveEditedBatchIds();
+  }
+
+  if (changed) {
+    writePublicBatchesFile(finalList, oldList);
+  }
+
+  return finalList.map(formatBatchForClient);
+}
+
 function getAccountKey(userId?: string, mobile?: string): string {
   const uid = String(userId || '').trim();
   if (uid) return `uid:${uid}`;
@@ -241,14 +575,18 @@ function mergeBatches(...lists: Array<NormalizedBatch[] | undefined>): Normalize
           id,
           oldId: item.oldId,
           title: item.title,
-          thumbnail: item.thumbnail
+          thumbnail: item.thumbnail,
+          category: item.category,
+          tag: item.tag
         });
       } else {
         map.set(id, {
           id,
           oldId: existing.oldId || item.oldId,
           title: existing.title && !existing.title.startsWith('Vidyagram Batch (') ? existing.title : item.title || existing.title,
-          thumbnail: existing.thumbnail || item.thumbnail
+          thumbnail: existing.thumbnail || item.thumbnail,
+          category: existing.category || item.category,
+          tag: existing.tag || item.tag
         });
       }
     }
@@ -459,43 +797,49 @@ async function fetchUserSpecificBatches(userId: string): Promise<NormalizedBatch
   }
 }
 
-// API: Live Batches list directly from upstream server (ALL available public batches + optional user sync merge)
+// API: Live Batches list directly from upstream server (persisted to public/batches.json on add/update)
 app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) => {
   const publicCacheKey = 'live_batches_public';
   const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
   const session = resolveSessionFromReq(req);
   const requestedUserId = String(session?.userId || req.query.user_id || '').trim();
 
-  let publicList: NormalizedBatch[] = [];
+  const fileMtime = getPublicBatchesMtime();
   const cached = cache.get(publicCacheKey);
-  if (!forceRefresh && cached && Date.now() - cached.time < CACHE_TTL) {
+  const cacheStillFresh =
+    !forceRefresh &&
+    cached &&
+    Date.now() - cached.time < CACHE_TTL &&
+    fileMtime <= lastPublicBatchesMtime;
+
+  let publicList: NormalizedBatch[] = [];
+  if (cacheStillFresh) {
     publicList = (cached.data as { new: NormalizedBatch[] }).new || [];
   } else {
     try {
-      publicList = await fetchAllUpstreamBatches();
-      if (publicList.length > 0) {
+      const upstreamList = await fetchAllUpstreamBatches();
+      if (upstreamList.length > 0) {
+        publicList = upsertBatchesInPublicFile(upstreamList, { pruneObsoleteSeed: true });
         cache.set(publicCacheKey, { time: Date.now(), data: { new: publicList, old: [], total: publicList.length } });
-        saveCatalogCache(publicList);
+      } else {
+        publicList = readPublicBatchesFile().newList.map(formatBatchForClient);
       }
     } catch (err: unknown) {
       const error = err as Error;
-      console.warn('Upstream batches fetch failed, falling back to cached/local:', error.message);
+      console.warn('Upstream batches fetch failed, falling back to public/batches.json:', error.message);
 
-      if (fs.existsSync(CATALOG_CACHE_FILE)) {
+      publicList = readPublicBatchesFile().newList.map(formatBatchForClient);
+
+      if (publicList.length === 0 && fs.existsSync(CATALOG_CACHE_FILE)) {
         try {
           const cachedDisk = JSON.parse(fs.readFileSync(CATALOG_CACHE_FILE, 'utf8')) as { new?: NormalizedBatch[] };
           if (Array.isArray(cachedDisk.new) && cachedDisk.new.length > 0) {
-            publicList = cachedDisk.new;
+            publicList = cachedDisk.new.map(formatBatchForClient);
           }
         } catch {}
       }
 
       if (publicList.length === 0) {
-        const localFile = path.join(__dirname, 'src/data/batches.json');
-        if (fs.existsSync(localFile)) {
-          const data = JSON.parse(fs.readFileSync(localFile, 'utf8'));
-          return res.json(data);
-        }
         return res.status(500).json({ error: 'Failed to fetch batches', message: error.message });
       }
     }
@@ -507,10 +851,116 @@ app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) =
     const account = userStore.accounts[getAccountKey(requestedUserId, session?.mobile)];
     const liveUserBatches = await fetchUserSpecificBatches(requestedUserId);
     userBatches = mergeBatches(account?.syncedBatches, liveUserBatches);
+    if (userBatches.length > 0) {
+      publicList = upsertBatchesInPublicFile(userBatches);
+    }
   }
 
-  const merged = mergeBatches(publicList, userBatches);
+  const merged = mergeBatches(publicList, userBatches).map(formatBatchForClient);
   return res.json({ new: merged, old: [], total: merged.length });
+});
+
+// API: Add or update batches and persist directly into public/batches.json
+app.post('/api/batches', (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const rawList: Array<Record<string, unknown>> = Array.isArray(body.batches)
+    ? (body.batches as Array<Record<string, unknown>>)
+    : Array.isArray(body.new)
+    ? (body.new as Array<Record<string, unknown>>)
+    : body.batch && typeof body.batch === 'object'
+    ? [body.batch as Record<string, unknown>]
+    : [body];
+
+  const existingBefore = new Set(readPublicBatchesFile().newList.map((b) => b.id));
+  const incoming: NormalizedBatch[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rawTitle = String(item.title ?? item.name ?? '').trim();
+    if (!rawTitle) continue;
+    const rawId = String(item.id ?? item._id ?? item.courseId ?? item.course_id ?? '').trim();
+    const id = rawId || crypto.randomBytes(12).toString('hex');
+    const oldId = item.oldId ? String(item.oldId).trim() : undefined;
+    const thumbnail = String(item.thumbnail ?? item.image ?? item.banner ?? '').trim();
+    const category = item.category ? String(item.category).trim() : undefined;
+    const tag = item.tag ? String(item.tag).trim() : undefined;
+    incoming.push({ id, oldId, title: rawTitle, thumbnail, category, tag });
+  }
+
+  if (incoming.length === 0) {
+    return res.status(400).json({ success: false, error: 'Batch title is required' });
+  }
+
+  const persisted = upsertBatchesInPublicFile(incoming, { markCustomEdit: true, prependNew: true });
+  const savedItems = incoming.map((inc) => persisted.find((p) => p.id === inc.id) || formatBatchForClient(inc));
+  const anyCreated = incoming.some((inc) => !existingBefore.has(inc.id));
+
+  return res.status(anyCreated ? 201 : 200).json({
+    success: true,
+    created: anyCreated,
+    updated: incoming.some((inc) => existingBefore.has(inc.id)),
+    batch: savedItems[0],
+    batches: savedItems,
+    total: persisted.length
+  });
+});
+
+app.route('/api/batches/:id').put((req: Request, res: Response) => {
+  const targetId = String(req.params.id || '').trim();
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const { newList } = readPublicBatchesFile();
+  const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
+
+  const nextTitle = String(body.title ?? body.name ?? existing?.title ?? '').trim();
+  if (!targetId || !nextTitle) {
+    return res.status(400).json({ success: false, error: 'Valid batch id and title are required' });
+  }
+
+  const updatedBatch: NormalizedBatch = {
+    id: existing ? existing.id : targetId,
+    oldId: body.oldId !== undefined ? String(body.oldId).trim() || undefined : existing?.oldId,
+    title: nextTitle,
+    thumbnail:
+      body.thumbnail !== undefined || body.image !== undefined || body.banner !== undefined
+        ? String(body.thumbnail ?? body.image ?? body.banner ?? '').trim()
+        : existing?.thumbnail || '',
+    category: body.category !== undefined ? String(body.category).trim() || undefined : existing?.category,
+    tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing?.tag
+  };
+
+  const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
+  const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
+  return res.json({ success: true, updated: Boolean(existing), batch: saved, total: persisted.length });
+}).patch((req: Request, res: Response) => {
+  const targetId = String(req.params.id || '').trim();
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const { newList } = readPublicBatchesFile();
+  const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
+
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Batch not found' });
+  }
+
+  const nextTitle = String(body.title ?? body.name ?? existing.title).trim();
+  if (!nextTitle) {
+    return res.status(400).json({ success: false, error: 'Batch title cannot be empty' });
+  }
+
+  const updatedBatch: NormalizedBatch = {
+    id: existing.id,
+    oldId: body.oldId !== undefined ? String(body.oldId).trim() || undefined : existing.oldId,
+    title: nextTitle,
+    thumbnail:
+      body.thumbnail !== undefined || body.image !== undefined || body.banner !== undefined
+        ? String(body.thumbnail ?? body.image ?? body.banner ?? '').trim()
+        : existing.thumbnail,
+    category: body.category !== undefined ? String(body.category).trim() || undefined : existing.category,
+    tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing.tag
+  };
+
+  const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
+  const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
+  return res.json({ success: true, updated: true, batch: saved, total: persisted.length });
 });
 
 // API: Send OTP via Vidyagram auth.php
@@ -628,12 +1078,16 @@ app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
     userStore.sessions[sessionId] = session;
     saveUserStore();
 
-    // Ensure full catalog remains intact with any synced user batches merged in
+    // Ensure full catalog remains intact with any synced user batches merged in & persisted to public/batches.json
     let publicCatalog: NormalizedBatch[] = [];
     try {
       publicCatalog = await fetchAllUpstreamBatches();
     } catch {}
-    const fullCatalog = mergeBatches(publicCatalog, mergedSyncedBatches);
+    const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
+    const persistedCatalog = toPersist.length > 0
+      ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
+      : readPublicBatchesFile().newList.map(formatBatchForClient);
+    const fullCatalog = mergeBatches(persistedCatalog, mergedSyncedBatches).map(formatBatchForClient);
 
     return res.json({
       success: true,
@@ -669,6 +1123,10 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
     account?.enrolledIds,
     liveUserBatches.map((b) => b.id)
   );
+
+  if (mergedSyncedBatches.length > 0) {
+    upsertBatchesInPublicFile(mergedSyncedBatches);
+  }
 
   if (account) {
     account.enrolledIds = mergedEnrolledIds;
@@ -739,6 +1197,10 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
     existing.updatedAt = new Date().toISOString();
     userStore.accounts[accountKey] = existing;
     saveUserStore();
+
+    if (incomingBatches.length > 0) {
+      upsertBatchesInPublicFile(incomingBatches);
+    }
   }
 
   return res.json({
