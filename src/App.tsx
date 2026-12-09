@@ -124,11 +124,16 @@ export default function App() {
     } catch {}
   };
 
+  const syncedMissingRef = React.useRef<boolean>(false);
+  const batchesRef = React.useRef<Batch[]>(batches);
+  batchesRef.current = batches;
+
   const fetchAndMergeBatches = React.useCallback(
-    async (activeSession?: UserSession | null) => {
+    async (activeSession?: UserSession | null, options?: { forceRefresh?: boolean }) => {
       try {
         const params = new URLSearchParams();
         if (activeSession?.userId) params.set('user_id', activeSession.userId);
+        if (options?.forceRefresh) params.set('refresh', '1');
         const query = params.toString() ? `?${params.toString()}` : '';
         const headers: Record<string, string> = {};
         if (activeSession?.sessionId) headers['X-Session-Id'] = activeSession.sessionId;
@@ -145,12 +150,64 @@ export default function App() {
                 ...(data.courses || [])
               ];
           const fetched = mergeBatchLists(rawList);
-          if (fetched.length > 0) {
+          const accountUserBatches = Array.isArray(data?.userBatches)
+            ? mergeBatchLists(data.userBatches)
+            : [];
+          const accountEnrolledIds = Array.isArray(data?.enrolledIds)
+            ? data.enrolledIds.map(String)
+            : [];
+
+          if (accountEnrolledIds.length > 0) {
+            setEnrolledIds((prev) => {
+              const merged = mergeUniqueStrings(prev, accountEnrolledIds);
+              persistEnrolledLocal(merged);
+              return merged;
+            });
+          }
+
+          if (fetched.length > 0 || accountUserBatches.length > 0) {
+            const legacySeedIds = new Set(
+              ((localBatchesData.new || []) as Batch[])
+                .map((b) => String(b.id))
+                .filter((id) => /^\d+$/.test(id))
+            );
+            const fetchedIdOrOldIds = new Set<string>();
+            for (const f of fetched) {
+              fetchedIdOrOldIds.add(String(f.id));
+              if (f.oldId) fetchedIdOrOldIds.add(String(f.oldId));
+            }
+
+            const missingToPersist = batchesRef.current.filter((p) => {
+              const pid = String(p.id);
+              if (fetchedIdOrOldIds.has(pid)) return false;
+              if (legacySeedIds.has(pid) && /^\d+$/.test(pid)) return false;
+              return Boolean(p.title && p.title.trim());
+            });
+
             setBatches((prev) => {
-              const merged = mergeBatchLists(fetched, prev.filter((p) => !fetched.some((f) => String(f.id) === String(p.id))));
+              const extras = prev.filter((p) => {
+                const pid = String(p.id);
+                if (fetchedIdOrOldIds.has(pid)) return false;
+                if (legacySeedIds.has(pid) && /^\d+$/.test(pid)) return false;
+                return Boolean(p.title && p.title.trim());
+              });
+              const merged = mergeBatchLists(fetched, accountUserBatches, extras);
               persistCatalogLocal(merged);
               return merged;
             });
+
+            if (missingToPersist.length > 0 && (!syncedMissingRef.current || options?.forceRefresh)) {
+              syncedMissingRef.current = true;
+              fetch('/api/batches', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  batches: missingToPersist,
+                  fromClientCache: true,
+                  preserveOrder: true
+                })
+              }).catch(() => {});
+            }
             return;
           }
         }
@@ -171,6 +228,8 @@ export default function App() {
 
     async function init() {
       const currentSess = session;
+      let needsLazySync = Boolean(currentSess && !currentSess.sessionId && (currentSess.userId || currentSess.mobile));
+
       if (currentSess?.sessionId) {
         try {
           const sessRes = await fetch(
@@ -207,32 +266,57 @@ export default function App() {
               });
             }
           } else if (!cancelled && sessRes.status === 401) {
-            // Session expired on server; re-sync lazily via user_id without clearing catalog or enrolled list
-            try {
-              const syncRes = await fetch(
-                `/api/user/sync?user_id=${encodeURIComponent(currentSess.userId)}&mobile=${encodeURIComponent(currentSess.mobile || '')}`
-              );
-              if (syncRes.ok) {
-                const syncData = (await syncRes.json()) as {
-                  enrolledIds?: string[];
-                  syncedBatches?: Batch[];
-                };
-                if (Array.isArray(syncData.enrolledIds)) {
-                  setEnrolledIds((prev) => {
-                    const merged = mergeUniqueStrings(prev, syncData.enrolledIds);
-                    persistEnrolledLocal(merged);
-                    return merged;
-                  });
+            needsLazySync = true;
+          }
+        } catch {}
+      }
+
+      if (!cancelled && needsLazySync && currentSess && (currentSess.userId || currentSess.mobile)) {
+        // Session expired or password-synced on server; re-sync bidirectionally without losing client batches or enrolled list
+        try {
+          const localEnrolledSnapshot = enrolledIds;
+          const localEnrolledBatchObjs = batches.filter((b) =>
+            localEnrolledSnapshot.includes(String(b.id))
+          );
+          const hasLocalState = localEnrolledSnapshot.length > 0 || localEnrolledBatchObjs.length > 0;
+
+          const syncRes = await fetch(
+            hasLocalState
+              ? '/api/user/sync'
+              : `/api/user/sync?user_id=${encodeURIComponent(currentSess.userId)}&mobile=${encodeURIComponent(currentSess.mobile || '')}`,
+            hasLocalState
+              ? {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    userId: currentSess.userId,
+                    mobile: currentSess.mobile || '',
+                    firstName: currentSess.firstName || '',
+                    enrolledIds: localEnrolledSnapshot,
+                    batches: localEnrolledBatchObjs
+                  })
                 }
-                if (Array.isArray(syncData.syncedBatches)) {
-                  setBatches((prev) => {
-                    const merged = mergeBatchLists(prev, syncData.syncedBatches);
-                    persistCatalogLocal(merged);
-                    return merged;
-                  });
-                }
-              }
-            } catch {}
+              : undefined
+          );
+          if (syncRes.ok) {
+            const syncData = (await syncRes.json()) as {
+              enrolledIds?: string[];
+              syncedBatches?: Batch[];
+            };
+            if (Array.isArray(syncData.enrolledIds)) {
+              setEnrolledIds((prev) => {
+                const merged = mergeUniqueStrings(prev, syncData.enrolledIds);
+                persistEnrolledLocal(merged);
+                return merged;
+              });
+            }
+            if (Array.isArray(syncData.syncedBatches)) {
+              setBatches((prev) => {
+                const merged = mergeBatchLists(prev, syncData.syncedBatches);
+                persistCatalogLocal(merged);
+                return merged;
+              });
+            }
           }
         } catch {}
       }
@@ -300,7 +384,10 @@ export default function App() {
     });
   };
 
-  // Login / Sync / Logout handlers (preserving full catalog and saved batches across cycles)
+  // Login / Sync / Logout handlers (immediately fetch account batches, update live UI, and persist to public/batches.json)
+  const enrolledIdsRef = React.useRef<string[]>(enrolledIds);
+  enrolledIdsRef.current = enrolledIds;
+
   const handleLoginSuccess = (payload: {
     session: UserSession;
     enrolledIds: string[];
@@ -312,21 +399,128 @@ export default function App() {
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload.session));
     } catch {}
 
-    setEnrolledIds((prev) => {
-      const merged = mergeUniqueStrings(prev, payload.enrolledIds);
-      persistEnrolledLocal(merged);
-      return merged;
-    });
+    const nextEnrolledIds = mergeUniqueStrings(enrolledIdsRef.current, payload.enrolledIds);
+    setEnrolledIds(nextEnrolledIds);
+    persistEnrolledLocal(nextEnrolledIds);
 
-    setBatches((prev) => {
-      const merged = mergeBatchLists(payload.catalogBatches, prev, payload.syncedBatches);
-      persistCatalogLocal(merged);
-      return merged;
-    });
+    const immediateMerged = mergeBatchLists(
+      payload.catalogBatches,
+      batchesRef.current,
+      payload.syncedBatches
+    );
+    setBatches(immediateMerged);
+    persistCatalogLocal(immediateMerged);
+    setLoadingBatches(false);
+
+    // Immediately trigger batch fetch for the newly logged-in account & persist discovered batches to public/batches.json
+    void (async () => {
+      try {
+        const headers: Record<string, string> = {};
+        if (payload.session.sessionId) headers['X-Session-Id'] = payload.session.sessionId;
+
+        let discoveredEnrolled = [...nextEnrolledIds];
+        let discoveredBatches = [...(payload.syncedBatches || [])];
+
+        // 1. Pull latest session / user-sync state for the logged-in account
+        if (payload.session.sessionId) {
+          const sessRes = await fetch(
+            `/api/auth/session?session_id=${encodeURIComponent(payload.session.sessionId)}`,
+            { cache: 'no-store', headers }
+          ).catch(() => null);
+          if (sessRes?.ok) {
+            const sessData = (await sessRes.json().catch(() => null)) as {
+              enrolledIds?: string[];
+              syncedBatches?: Batch[];
+            } | null;
+            if (sessData) {
+              if (Array.isArray(sessData.enrolledIds)) {
+                discoveredEnrolled = mergeUniqueStrings(discoveredEnrolled, sessData.enrolledIds);
+              }
+              if (Array.isArray(sessData.syncedBatches)) {
+                discoveredBatches = mergeBatchLists(discoveredBatches, sessData.syncedBatches);
+              }
+            }
+          }
+        } else if (payload.session.userId || payload.session.mobile) {
+          const syncRes = await fetch(
+            `/api/user/sync?user_id=${encodeURIComponent(payload.session.userId)}&mobile=${encodeURIComponent(payload.session.mobile || '')}`,
+            { cache: 'no-store' }
+          ).catch(() => null);
+          if (syncRes?.ok) {
+            const syncData = (await syncRes.json().catch(() => null)) as {
+              enrolledIds?: string[];
+              syncedBatches?: Batch[];
+            } | null;
+            if (syncData) {
+              if (Array.isArray(syncData.enrolledIds)) {
+                discoveredEnrolled = mergeUniqueStrings(discoveredEnrolled, syncData.enrolledIds);
+              }
+              if (Array.isArray(syncData.syncedBatches)) {
+                discoveredBatches = mergeBatchLists(discoveredBatches, syncData.syncedBatches);
+              }
+            }
+          }
+        }
+
+        // 2. Refresh full catalog + user-specific batches and update live UI immediately
+        await fetchAndMergeBatches(payload.session, { forceRefresh: true });
+
+        if (discoveredEnrolled.length > 0) {
+          setEnrolledIds((prev) => {
+            const merged = mergeUniqueStrings(prev, discoveredEnrolled);
+            persistEnrolledLocal(merged);
+            return merged;
+          });
+        }
+
+        if (discoveredBatches.length > 0) {
+          setBatches((prev) => {
+            const merged = mergeBatchLists(prev, discoveredBatches);
+            persistCatalogLocal(merged);
+            return merged;
+          });
+
+          // 3. Persist discovered batches cleanly into public/batches.json & user_store without duplicates
+          await fetch('/api/batches', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              batches: discoveredBatches,
+              fromClientCache: true,
+              preserveOrder: true
+            })
+          }).catch(() => {});
+        }
+
+        const currentPool = mergeBatchLists(immediateMerged, batchesRef.current);
+        const enrolledBatchObjs = currentPool.filter((b) =>
+          discoveredEnrolled.includes(String(b.id))
+        );
+        const batchesToSync = mergeBatchLists(discoveredBatches, enrolledBatchObjs);
+        if (payload.session.userId || payload.session.mobile) {
+          await fetch('/api/user/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(payload.session.sessionId ? { 'X-Session-Id': payload.session.sessionId } : {})
+            },
+            body: JSON.stringify({
+              sessionId: payload.session.sessionId,
+              userId: payload.session.userId,
+              mobile: payload.session.mobile,
+              firstName: payload.session.firstName,
+              enrolledIds: discoveredEnrolled,
+              batches: batchesToSync
+            })
+          }).catch(() => {});
+        }
+      } catch {}
+    })();
   };
 
   const handleSyncNow = async () => {
     if (!session) return;
+    const syncedLocalBatches = batches.filter((b) => enrolledIds.includes(String(b.id)));
     const res = await fetch('/api/user/sync', {
       method: 'POST',
       headers: {
@@ -337,7 +531,9 @@ export default function App() {
         sessionId: session.sessionId,
         userId: session.userId,
         mobile: session.mobile,
-        enrolledIds
+        firstName: session.firstName,
+        enrolledIds,
+        batches: syncedLocalBatches
       })
     });
     if (res.ok) {

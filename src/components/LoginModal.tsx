@@ -181,10 +181,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           body: JSON.stringify({
             userId: effectiveUserId,
             mobile: effectiveMobile,
+            firstName: derivedName || '',
             enrolledIds: localEnrolledIds
           })
         }),
-        fetch(`/api/batches?user_id=${encodeURIComponent(effectiveUserId)}`, {
+        fetch(`/api/batches?user_id=${encodeURIComponent(effectiveUserId)}&refresh=1`, {
           cache: 'no-store'
         }).catch(() => null)
       ]);
@@ -203,13 +204,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       let catalogBatches: Batch[] | undefined;
+      let fetchedUserBatches: Batch[] = [];
+      let fetchedEnrolledIds: string[] = [];
       if (batchesRes && batchesRes.ok) {
         const bData = (await batchesRes.json().catch(() => null)) as {
           new?: Batch[];
           old?: Batch[];
+          userBatches?: Batch[];
+          enrolledIds?: string[];
         } | null;
         if (bData) {
           catalogBatches = [...(bData.new || []), ...(bData.old || [])];
+          if (Array.isArray(bData.userBatches)) fetchedUserBatches = bData.userBatches;
+          if (Array.isArray(bData.enrolledIds)) fetchedEnrolledIds = bData.enrolledIds;
         }
       }
 
@@ -221,10 +228,25 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         syncedAt: syncData.updatedAt || new Date().toISOString()
       };
 
+      const mergedEnrolled = Array.from(
+        new Set([
+          ...localEnrolledIds,
+          ...(Array.isArray(syncData.enrolledIds) ? syncData.enrolledIds : []),
+          ...fetchedEnrolledIds
+        ])
+      );
+      const mergedSyncedMap = new Map<string, Batch>();
+      for (const b of [
+        ...(Array.isArray(syncData.syncedBatches) ? syncData.syncedBatches : []),
+        ...fetchedUserBatches
+      ]) {
+        if (b?.id) mergedSyncedMap.set(String(b.id), b);
+      }
+
       onLoginSuccess({
         session: nextSession,
-        enrolledIds: Array.isArray(syncData.enrolledIds) ? syncData.enrolledIds : localEnrolledIds,
-        syncedBatches: Array.isArray(syncData.syncedBatches) ? syncData.syncedBatches : [],
+        enrolledIds: mergedEnrolled,
+        syncedBatches: Array.from(mergedSyncedMap.values()),
         catalogBatches
       });
 

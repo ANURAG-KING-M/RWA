@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 // Enable CORS for all media/API requests
 app.use((_req, res, next) => {
@@ -594,33 +594,65 @@ function mergeBatches(...lists: Array<NormalizedBatch[] | undefined>): Normalize
   return Array.from(map.values());
 }
 
-function normalizeRawCourseItems(raw: unknown, reverseOldMap?: Map<string, string>): NormalizedBatch[] {
-  let arr: UpstreamBatchItem[] = [];
+function extractCourseArray(raw: unknown, depth = 0): UpstreamBatchItem[] {
+  if (depth > 5 || !raw) return [];
   if (Array.isArray(raw)) {
-    arr = raw as UpstreamBatchItem[];
-  } else if (raw && typeof raw === 'object') {
+    return raw as UpstreamBatchItem[];
+  }
+  if (typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
-    const candidate = obj.courses || obj.batches || obj.data || obj.list || obj.my_courses || obj.enrolledCourses;
-    if (Array.isArray(candidate)) {
-      arr = candidate as UpstreamBatchItem[];
+    const candidateKeys = [
+      'courses',
+      'batches',
+      'data',
+      'list',
+      'my_courses',
+      'enrolledCourses',
+      'results',
+      'items'
+    ];
+    for (const key of candidateKeys) {
+      const val = obj[key];
+      if (!val) continue;
+      if (Array.isArray(val)) return val as UpstreamBatchItem[];
+      if (typeof val === 'object') {
+        const nested = extractCourseArray(val, depth + 1);
+        if (nested.length > 0) return nested;
+      }
     }
   }
+  return [];
+}
+
+function normalizeRawCourseItems(raw: unknown, reverseOldMap?: Map<string, string>): NormalizedBatch[] {
+  const arr = extractCourseArray(raw);
 
   const out: NormalizedBatch[] = [];
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as UpstreamBatchItem & { courseName?: string; course_name?: string };
+    const rec = item as UpstreamBatchItem & {
+      courseName?: string;
+      course_name?: string;
+      oldId?: string | number;
+      category?: string;
+      tag?: string;
+    };
     const id = String(rec.id || rec._id || rec.courseId || rec.course_id || '').trim();
     if (!id) continue;
     const rawTitle = String(rec.name || rec.title || rec.courseName || rec.course_name || '').trim();
     const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
     const rawThumb = String(rec.thumbnail || rec.image || rec.banner || '').trim();
-    const proxiedThumb = rawThumb.startsWith('/api/img_proxy') ? rawThumb : wrapImgProxy(rawThumb);
+    const proxiedThumb = formatThumbForClient(rawThumb);
+    const oldId = rec.oldId ? String(rec.oldId).trim() : reverseOldMap?.get(id);
+    const category = rec.category ? String(rec.category).trim() : undefined;
+    const tag = rec.tag ? String(rec.tag).trim() : undefined;
     out.push({
       id,
-      oldId: reverseOldMap?.get(id),
+      ...(oldId ? { oldId } : {}),
       title,
-      thumbnail: proxiedThumb
+      thumbnail: proxiedThumb,
+      ...(category ? { category } : {}),
+      ...(tag ? { tag } : {})
     });
   }
   return out;
@@ -777,7 +809,7 @@ async function fetchAllUpstreamBatches(): Promise<NormalizedBatch[]> {
   return Array.from(batchMap.values());
 }
 
-async function fetchUserSpecificBatches(userId: string): Promise<NormalizedBatch[]> {
+async function fetchUserSpecificBatches(userId: string, token?: string): Promise<NormalizedBatch[]> {
   if (!userId || userId === DEFAULT_USER_ID) return [];
   try {
     const oldMap = await getOldToNewCourseMap();
@@ -785,10 +817,19 @@ async function fetchUserSpecificBatches(userId: string): Promise<NormalizedBatch
     for (const [oldId, newId] of oldMap.entries()) {
       if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
     }
-    const res = await fetch(
-      `${UPSTREAM_BASE}/batches.php?userId=${encodeURIComponent(userId)}&page=1&limit=200&all=1`,
-      { headers: UPSTREAM_HEADERS }
-    );
+    const headers: Record<string, string> = { ...UPSTREAM_HEADERS };
+    const params = new URLSearchParams({
+      userId,
+      user_id: userId,
+      page: '1',
+      limit: '200',
+      all: '1'
+    });
+    if (token) {
+      params.set('token', token);
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch(`${UPSTREAM_BASE}/batches.php?${params.toString()}`, { headers });
     if (!res.ok) return [];
     const json = await res.json();
     return normalizeRawCourseItems(json, reverseOldMap);
@@ -847,17 +888,42 @@ app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) =
 
   // Additively merge any synced account batches without ever filtering out public batches
   let userBatches: NormalizedBatch[] = [];
+  let userEnrolledIds: string[] = [];
   if (requestedUserId) {
-    const account = userStore.accounts[getAccountKey(requestedUserId, session?.mobile)];
-    const liveUserBatches = await fetchUserSpecificBatches(requestedUserId);
-    userBatches = mergeBatches(account?.syncedBatches, liveUserBatches);
+    const accountKey = getAccountKey(requestedUserId, session?.mobile);
+    const account = userStore.accounts[accountKey];
+    const publicIdSet = new Set(publicList.map((b) => String(b.id)));
+    const liveUserBatches = await fetchUserSpecificBatches(requestedUserId, session?.token || account?.token);
+    const extraAccountBatches = liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
+    userBatches = mergeBatches(account?.syncedBatches, extraAccountBatches);
+    userEnrolledIds = mergeUniqueIds(
+      account?.enrolledIds,
+      extraAccountBatches.map((b) => b.id)
+    );
+
     if (userBatches.length > 0) {
       publicList = upsertBatchesInPublicFile(userBatches);
+    }
+    if (account && extraAccountBatches.length > 0) {
+      account.syncedBatches = userBatches;
+      account.enrolledIds = userEnrolledIds;
+      account.updatedAt = new Date().toISOString();
+      saveUserStore();
     }
   }
 
   const merged = mergeBatches(publicList, userBatches).map(formatBatchForClient);
-  return res.json({ new: merged, old: [], total: merged.length });
+  return res.json({
+    new: merged,
+    old: [],
+    total: merged.length,
+    ...(requestedUserId
+      ? {
+          userBatches: userBatches.map(formatBatchForClient),
+          enrolledIds: userEnrolledIds
+        }
+      : {})
+  });
 });
 
 // API: Add or update batches and persist directly into public/batches.json
@@ -891,7 +957,11 @@ app.post('/api/batches', (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: 'Batch title is required' });
   }
 
-  const persisted = upsertBatchesInPublicFile(incoming, { markCustomEdit: true, prependNew: true });
+  const fromClientCache = Boolean(body.fromClientCache || body.preserveOrder);
+  const persisted = upsertBatchesInPublicFile(incoming, {
+    markCustomEdit: !fromClientCache,
+    prependNew: !fromClientCache
+  });
   const savedItems = incoming.map((inc) => persisted.find((p) => p.id === inc.id) || formatBatchForClient(inc));
   const anyCreated = incoming.some((inc) => !existingBefore.has(inc.id));
 
@@ -1038,8 +1108,8 @@ app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
     }
 
     // Extract courses from my_courses_response + user-scoped batches.php
-    const myCoursesNormalized = normalizeRawCourseItems(payload?.my_courses_response?.data, reverseOldMap);
-    const liveUserBatches = await fetchUserSpecificBatches(userId);
+    const myCoursesNormalized = normalizeRawCourseItems(payload?.my_courses_response, reverseOldMap);
+    const liveUserBatches = await fetchUserSpecificBatches(userId, token);
     const newlySyncedBatches = mergeBatches(myCoursesNormalized, liveUserBatches);
 
     const accountKey = getAccountKey(userId, mobile);
@@ -1117,7 +1187,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   }
 
   const account = userStore.accounts[session.accountKey];
-  const liveUserBatches = await fetchUserSpecificBatches(session.userId);
+  const liveUserBatches = await fetchUserSpecificBatches(session.userId, session.token || account?.token);
   const mergedSyncedBatches = mergeBatches(account?.syncedBatches, liveUserBatches);
   const mergedEnrolledIds = mergeUniqueIds(
     account?.enrolledIds,
@@ -1172,11 +1242,12 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
     return res.status(401).json({ success: false, msg: 'Active session or account identifier required' });
   }
 
+  const rawFirstName = String(req.body?.firstName || session?.firstName || '').trim();
   const existing = userStore.accounts[accountKey] || {
     accountKey,
     userId: rawUserId,
     mobile: rawMobile,
-    firstName: session?.firstName || '',
+    firstName: rawFirstName,
     token: session?.token || '',
     enrolledIds: [],
     syncedBatches: [],
@@ -1190,6 +1261,9 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
     const replaceEnrolled = Boolean(req.body?.replaceEnrolled);
     const incomingBatches = normalizeRawCourseItems(req.body?.batches);
 
+    if (rawFirstName && !existing.firstName) {
+      existing.firstName = rawFirstName;
+    }
     existing.enrolledIds = replaceEnrolled
       ? mergeUniqueIds(incomingEnrolled)
       : mergeUniqueIds(existing.enrolledIds, incomingEnrolled);
