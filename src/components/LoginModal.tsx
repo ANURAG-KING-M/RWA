@@ -38,7 +38,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   session,
   enrolledCount,
   localEnrolledIds,
-  localBatches = [],
   onLoginSuccess,
   onSyncNow,
   onLogout
@@ -46,6 +45,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [loginMode, setLoginMode] = useState<'otp' | 'password'>('otp');
   const [mobile, setMobile] = useState('');
   const [otp, setOtp] = useState('');
+  const [otpRequestId, setOtpRequestId] = useState('');
+  const [resetToken, setResetToken] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState('');
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -59,6 +61,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setStatus(null);
+      setResetToken(null);
+      setNewPassword('');
       if (session?.mobile) {
         setMobile(session.mobile);
       }
@@ -69,28 +73,37 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
   const handleModeSwitch = (mode: 'otp' | 'password') => {
     setLoginMode(mode);
+    setResetToken(null);
+    setNewPassword('');
     setStatus(null);
   };
 
   const handleSendOtp = async () => {
-    const cleaned = mobile.replace(/\D+/g, '').trim();
-    if (cleaned.length < 10) {
-      setStatus({ type: 'error', msg: 'Please enter a valid 10-digit mobile number.' });
+    const raw = mobile.trim();
+    const cleaned = raw.replace(/\D+/g, '');
+    const isEmail = raw.includes('@');
+    const identifier = isEmail ? raw : cleaned.slice(-10);
+
+    if (!identifier || (!isEmail && identifier.length < 10)) {
+      setStatus({ type: 'error', msg: 'Please enter a valid 10-digit mobile number or email.' });
       return;
     }
 
     setSendingOtp(true);
-    setStatus({ type: 'info', msg: 'Sending OTP to your mobile...' });
+    setResetToken(null);
+    setStatus({ type: 'info', msg: 'Sending OTP via Rojgar With Ankit...' });
     try {
-      const res = await fetch(`/api/auth/send_otp?mobile=${encodeURIComponent(cleaned)}`);
+      const res = await fetch(`/api/auth/send_otp?mobile=${encodeURIComponent(identifier)}`);
       const data = (await res.json().catch(() => ({}))) as {
         state?: number;
         success?: boolean;
+        otpRequestId?: string;
         msg?: string;
         error?: string;
       };
 
       if (res.ok && (data.state === 200 || data.success !== false)) {
+        if (data.otpRequestId) setOtpRequestId(data.otpRequestId);
         setStatus({ type: 'success', msg: data.msg || 'OTP sent successfully. Check your messages.' });
       } else {
         setStatus({ type: 'error', msg: data.msg || data.error || 'Could not send OTP.' });
@@ -102,25 +115,23 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     }
   };
 
-  const handleVerifyLogin = async (e: React.FormEvent) => {
+  const handleCompletePasswordReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = mobile.replace(/\D+/g, '').trim();
-    const cleanedOtp = otp.trim();
-
-    if (cleaned.length < 10 || !cleanedOtp) {
-      setStatus({ type: 'error', msg: 'Both mobile number and OTP are required.' });
+    if (!resetToken || !newPassword.trim()) {
+      setStatus({ type: 'error', msg: 'Please enter a new password to complete login.' });
       return;
     }
 
     setVerifying(true);
-    setStatus({ type: 'info', msg: 'Verifying login and syncing your batches...' });
+    setStatus({ type: 'info', msg: 'Updating password and syncing your RWA batches...' });
     try {
-      const res = await fetch('/api/auth/verify_login', {
+      const res = await fetch('/api/auth/complete_password_reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          mobile: cleaned,
-          otp: cleanedOtp,
+          resetToken,
+          newPassword: newPassword.trim(),
+          identifier: mobile.trim(),
           localEnrolledIds
         })
       });
@@ -141,7 +152,78 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           catalogBatches: Array.isArray(data.catalogBatches) ? data.catalogBatches : undefined
         });
         setOtp('');
-        setStatus({ type: 'success', msg: 'Logged in & batches synced!' });
+        setOtpRequestId('');
+        setResetToken(null);
+        setNewPassword('');
+        setStatus({ type: 'success', msg: 'Logged in & RWA batches synced!' });
+        setTimeout(() => onClose(), 450);
+      } else {
+        setStatus({ type: 'error', msg: data.msg || 'Could not complete password update.' });
+      }
+    } catch {
+      setStatus({ type: 'error', msg: 'Network error while updating password.' });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleVerifyLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = mobile.trim();
+    const cleaned = raw.replace(/\D+/g, '');
+    const isEmail = raw.includes('@');
+    const identifier = isEmail ? raw : cleaned.slice(-10);
+    const cleanedOtp = otp.trim();
+
+    if (!identifier || (!isEmail && identifier.length < 10) || !cleanedOtp) {
+      setStatus({ type: 'error', msg: 'Both mobile number / email and OTP are required.' });
+      return;
+    }
+
+    setVerifying(true);
+    setStatus({ type: 'info', msg: 'Verifying login and syncing your Rojgar With Ankit batches...' });
+    try {
+      const res = await fetch('/api/auth/verify_login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mobile: identifier,
+          identifier,
+          otp: cleanedOtp,
+          otpRequestId: otpRequestId || undefined,
+          localEnrolledIds
+        })
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        needsPasswordReset?: boolean;
+        resetToken?: string;
+        msg?: string;
+        session?: UserSession;
+        enrolledIds?: string[];
+        syncedBatches?: Batch[];
+        catalogBatches?: Batch[];
+      };
+
+      if (res.ok && data.needsPasswordReset && data.resetToken) {
+        setResetToken(data.resetToken);
+        setStatus({
+          type: 'info',
+          msg: data.msg || 'OTP verified. Enter a new password to complete your RWA login.'
+        });
+        return;
+      }
+
+      if (res.ok && data.success && data.session) {
+        onLoginSuccess({
+          session: data.session,
+          enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
+          syncedBatches: Array.isArray(data.syncedBatches) ? data.syncedBatches : [],
+          catalogBatches: Array.isArray(data.catalogBatches) ? data.catalogBatches : undefined
+        });
+        setOtp('');
+        setOtpRequestId('');
+        setStatus({ type: 'success', msg: 'Logged in & RWA batches synced!' });
         setTimeout(() => onClose(), 450);
       } else {
         setStatus({ type: 'error', msg: data.msg || 'Invalid OTP or login failed.' });
@@ -159,23 +241,18 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     const cleanedPassword = password.trim();
 
     if (!cleanedId || !cleanedPassword) {
-      setStatus({ type: 'error', msg: 'User ID (or Mobile/Email) and Password are required.' });
+      setStatus({ type: 'error', msg: 'Mobile number / Email and Password are required.' });
       return;
     }
 
     const looksLikePhone = /^\+?[\d\s-]{10,}$/.test(cleanedId);
-    const extractedDigits = looksLikePhone ? cleanedId.replace(/\D+/g, '') : '';
+    const extractedDigits = looksLikePhone ? cleanedId.replace(/\D+/g, '').slice(-10) : '';
     const effectiveEmail = !looksLikePhone && cleanedId.includes('@') ? cleanedId.toLowerCase() : '';
     const effectiveUserId = looksLikePhone ? extractedDigits : effectiveEmail || cleanedId;
     const effectiveMobile = looksLikePhone ? extractedDigits : '';
-    const derivedName = looksLikePhone
-      ? undefined
-      : effectiveEmail
-      ? effectiveEmail.split('@')[0]
-      : cleanedId;
 
     setLoggingInPassword(true);
-    setStatus({ type: 'info', msg: 'Signing in and syncing your batches...' });
+    setStatus({ type: 'info', msg: 'Signing in with Rojgar With Ankit and syncing your batches...' });
     try {
       const loginRes = await fetch('/api/auth/password_login', {
         method: 'POST',
@@ -186,14 +263,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           mobile: effectiveMobile,
           email: effectiveEmail,
           password: cleanedPassword,
-          firstName: derivedName || '',
-          localEnrolledIds,
-          localBatches
+          localEnrolledIds
         })
       });
 
       const loginData = (await loginRes.json().catch(() => ({}))) as {
         success?: boolean;
+        next?: string;
+        otpRequestId?: string;
         msg?: string;
         error?: string;
         session?: UserSession;
@@ -201,6 +278,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         syncedBatches?: Batch[];
         catalogBatches?: Batch[];
       };
+
+      if (loginData.next === 'password_expired') {
+        setMobile(effectiveMobile || cleanedId);
+        if (loginData.otpRequestId) setOtpRequestId(loginData.otpRequestId);
+        setLoginMode('otp');
+        setStatus({
+          type: 'info',
+          msg: loginData.msg || 'Password expired. Verify the OTP sent to your mobile.'
+        });
+        return;
+      }
 
       if (!loginRes.ok || !loginData.success || !loginData.session) {
         setStatus({ type: 'error', msg: loginData.msg || loginData.error || 'Could not sign in right now.' });
@@ -214,15 +302,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       let fetchedUserBatches: Batch[] = [];
       let fetchedEnrolledIds: string[] = [];
 
-      const batchesRes = await fetch(
-        `/api/batches?user_id=${encodeURIComponent(loginData.session.userId)}&refresh=1`,
-        {
-          cache: 'no-store',
-          headers: loginData.session.sessionId
-            ? { 'X-Session-Id': loginData.session.sessionId }
-            : {}
-        }
-      ).catch(() => null);
+      const batchesRes = await fetch('/api/batches?refresh=1', {
+        cache: 'no-store',
+        headers: loginData.session.sessionId
+          ? { 'X-Session-Id': loginData.session.sessionId }
+          : {}
+      }).catch(() => null);
 
       if (batchesRes && batchesRes.ok) {
         const bData = (await batchesRes.json().catch(() => null)) as {
@@ -263,7 +348,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
       setPassword('');
       setShowPassword(false);
-      setStatus({ type: 'success', msg: 'Logged in & batches synced!' });
+      setStatus({ type: 'success', msg: 'Logged in & RWA batches synced!' });
       setTimeout(() => onClose(), 450);
     } catch {
       setStatus({ type: 'error', msg: 'Network error while signing in.' });
@@ -277,7 +362,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     setStatus(null);
     try {
       await onSyncNow();
-      setStatus({ type: 'success', msg: 'Batches & enrolled list synced.' });
+      setStatus({ type: 'success', msg: 'Rojgar With Ankit batches & enrolled list synced.' });
     } catch {
       setStatus({ type: 'error', msg: 'Could not sync batches right now.' });
     } finally {
@@ -290,7 +375,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     try {
       await onLogout();
       setOtp('');
+      setOtpRequestId('');
       setPassword('');
+      setResetToken(null);
+      setNewPassword('');
       setStatus({ type: 'info', msg: 'Logged out. Your catalog and saved batches remain intact.' });
     } finally {
       setLoggingOut(false);
@@ -311,15 +399,15 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
         <div className="mb-5">
           <p className="text-[11px] font-bold tracking-[0.18em] uppercase text-blue-400 mb-1">
-            VIDYAGRAM ACCOUNT
+            ROJGAR WITH ANKIT ACCOUNT
           </p>
           <h2 className="text-xl font-bold text-white font-heading">
-            {session ? 'Account & Batch Sync' : 'Sign In with Vidyagram'}
+            {session ? 'Account & Batch Sync' : 'Sign In with Rojgar With Ankit'}
           </h2>
           <p className="text-xs text-zinc-400 mt-1">
             {session
-              ? 'Your synced batches and saved list persist across reloads and sessions.'
-              : 'Optional sign-in to sync your purchased Vidyagram batches with the full catalog.'}
+              ? 'Your synced RWA batches and enrolled list persist across reloads and sessions.'
+              : 'Sign in with your Rojgar With Ankit credentials to sync your purchased batches automatically.'}
           </p>
         </div>
 
@@ -387,6 +475,40 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </button>
             </div>
           </div>
+        ) : resetToken ? (
+          <form onSubmit={handleCompletePasswordReset} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Set New Password
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  placeholder="Enter new password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-white transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={verifying}
+              className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>{verifying ? 'Saving & Syncing...' : 'Save Password & Sync Batches'}</span>
+            </button>
+          </form>
         ) : (
           <div>
             <div
@@ -428,15 +550,15 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               <form onSubmit={handleVerifyLogin} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Mobile Number
+                    Mobile Number or Email
                   </label>
                   <div className="flex gap-2">
                     <div className="relative flex-1">
                       <Smartphone className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
-                        type="tel"
-                        inputMode="numeric"
-                        placeholder="Enter mobile number"
+                        type="text"
+                        inputMode="tel"
+                        placeholder="Enter 10-digit mobile or email"
                         value={mobile}
                         onChange={(e) => setMobile(e.target.value)}
                         className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
@@ -462,7 +584,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     <input
                       type="text"
                       inputMode="numeric"
-                      placeholder="Enter OTP"
+                      placeholder="Enter 4-digit OTP"
                       value={otp}
                       onChange={(e) => setOtp(e.target.value)}
                       className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
@@ -483,14 +605,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               <form onSubmit={handlePasswordLogin} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    User ID / Mobile / Email
+                    Mobile Number / Email
                   </label>
                   <div className="relative">
                     <User className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
                       autoComplete="username"
-                      placeholder="Enter User ID, mobile, or email"
+                      placeholder="Enter mobile number or email"
                       value={loginId}
                       onChange={(e) => setLoginId(e.target.value)}
                       className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"

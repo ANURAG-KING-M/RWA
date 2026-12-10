@@ -53,8 +53,8 @@ export const BatchCard: React.FC<BatchCardProps> = ({
               isWarmAccent ? 'bg-rose-400' : 'bg-blue-400'
             }`}
           />
-          <span className="text-[11px] font-bold tracking-[0.18em] uppercase text-zinc-400 truncate">
-            L2R STUDY
+          <span className="text-[11px] font-bold tracking-[0.16em] uppercase text-zinc-400 truncate">
+            {batch.tag ? `RWA • ${batch.tag}` : 'ROJGAR WITH ANKIT'}
           </span>
         </div>
 

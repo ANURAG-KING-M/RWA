@@ -25,6 +25,7 @@ interface VideoPlayerModalProps {
   courseId: string | number;
   videoId: string;
   userId?: string;
+  sessionId?: string;
   videoTitle?: string;
   onClose: () => void;
   onOpenPdf?: (url: string, title: string) => void;
@@ -51,6 +52,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   courseId,
   videoId,
   userId,
+  sessionId,
   videoTitle,
   onClose,
   onOpenPdf,
@@ -105,7 +107,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           video_id: String(videoId)
         });
         if (userId) q.set('user_id', userId);
-        const res = await fetch(`/api/video_details?${q.toString()}`);
+        const headers: Record<string, string> = {};
+        if (sessionId) headers['X-Session-Id'] = sessionId;
+        const res = await fetch(`/api/video_details?${q.toString()}`, { headers });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data?.error || 'Failed to load lecture details from server');
@@ -143,7 +147,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [courseId, videoId, userId]);
+  }, [courseId, videoId, userId, sessionId]);
 
   const ytVideoId =
     extractYoutubeIdClient(selectedQualityUrl) ||
@@ -380,7 +384,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               {currentTitle}
             </h2>
             <p className="text-[10px] sm:text-[11px] text-blue-400 font-semibold tracking-wide flex items-center gap-2">
-              <span>L2R STUDY • Lecture Player</span>
+              <span>Rojgar With Ankit • Lecture Player</span>
               {videoData?.player_url && (
                 <span className="hidden sm:inline-block px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-300 text-[10px]">
                   Mode: {playerMode === 'native' ? 'Fast Player' : 'Web Player'}

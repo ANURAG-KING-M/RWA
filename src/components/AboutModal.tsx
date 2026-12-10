@@ -23,17 +23,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({ isOpen, onClose }) => {
 
         <div className="flex items-center gap-3.5 mb-5">
           <div className="w-12 h-12 rounded-2xl overflow-hidden ring-2 ring-blue-500/30">
-            <img src={APP_ICON} alt="L2R STUDY" className="w-full h-full object-cover" />
+            <img src={APP_ICON} alt="Rojgar With Ankit" className="w-full h-full object-cover" />
           </div>
           <div>
-            <h2 className="text-xl font-black text-white font-heading">L2R STUDY</h2>
-            <p className="text-xs text-blue-400 font-semibold">Free & Accessible Exam Preparation</p>
+            <h2 className="text-xl font-black text-white font-heading">Rojgar With Ankit</h2>
+            <p className="text-xs text-blue-400 font-semibold">Official Batches &amp; Exam Preparation</p>
           </div>
         </div>
 
         <div className="space-y-4 text-xs sm:text-sm text-stone-300 leading-relaxed mb-6">
           <p>
-            Welcome to <strong className="text-white">L2R STUDY</strong> — your complete portal for competitive examination batches, mathematics, reasoning, science, GS, English, and vocational skill batches.
+            Welcome to <strong className="text-white">Rojgar With Ankit</strong> — your complete portal for SSC, UP Police, Railway, Teaching, Defence, State Exams, live classes, study notes, and test series.
           </p>
 
           <div className="bg-white/5 rounded-2xl p-4 border border-white/5 space-y-2.5">

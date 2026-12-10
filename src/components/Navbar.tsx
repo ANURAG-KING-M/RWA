@@ -25,7 +25,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <header className="sticky top-0 z-40 w-full nav-glass">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-14 sm:min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        {/* Brand Lockup: App Icon + L2R STUDY */}
+        {/* Brand Lockup: App Icon + Rojgar With Ankit */}
         <button
           onClick={onGoHome}
           className="flex items-center gap-2.5 sm:gap-3 text-left focus:outline-none whitespace-nowrap shrink-0"
@@ -33,7 +33,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg overflow-hidden bg-white/10 ring-1 ring-white/15 shrink-0">
             <img
               src={APP_ICON}
-              alt="L2R STUDY"
+              alt="Rojgar With Ankit"
               className="w-full h-full object-cover"
               referrerPolicy="no-referrer"
               onError={(e) => {
@@ -41,8 +41,8 @@ export const Navbar: React.FC<NavbarProps> = ({
               }}
             />
           </div>
-          <span className="font-heading font-bold text-sm sm:text-lg tracking-[0.14em] sm:tracking-[0.18em] text-[#f3d18d] uppercase whitespace-nowrap shrink-0">
-            L2R STUDY
+          <span className="font-heading font-bold text-sm sm:text-lg tracking-[0.12em] sm:tracking-[0.16em] text-[#f3d18d] uppercase whitespace-nowrap shrink-0">
+            Rojgar With Ankit
           </span>
         </button>
 

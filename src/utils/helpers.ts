@@ -1,5 +1,7 @@
-export const APP_ICON = 'https://i.ibb.co/GfN6H9cB/IMG-20261128-091909-354.jpg';
-export const TELEGRAM_URL = 'https://t.me/GBFreestudy';
+export const APP_ICON =
+  '/api/img_proxy?url=' +
+  encodeURIComponent('https://nocache-appxdb-v2.classx.co.in/subject/2026-08-24-0.3585213204950797.webp');
+export const TELEGRAM_URL = 'https://t.me/rojgaarwithankit';
 
 // Deterministic gradient / badge generation for batches without thumbnails
 export function getBatchBanner(title: string): { bg: string; badge: string; icon: string } {

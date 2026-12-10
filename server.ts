@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import net from 'net';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -13,27 +14,141 @@ const PORT = 3000;
 
 app.use(express.json({ limit: '5mb' }));
 
-// Enable CORS for all media/API requests
-app.use((_req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id');
+// CORS headers for media and API routes
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (req.path.startsWith('/api/auth') || req.path.startsWith('/api/user')) {
+    if (origin) {
+      res.header('Access-Control-Allow-Origin', origin);
+      res.header('Vary', 'Origin');
+    }
+  } else {
+    res.header('Access-Control-Allow-Origin', '*');
+  }
+  res.header(
+    'Access-Control-Allow-Headers',
+    'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id, Authorization'
+  );
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
   next();
 });
 
-const cache = new Map<string, { time: number; data: unknown }>();
-const classMetaCache = new Map<string, { title: string; ytUrl: string; pdfUrl: string }>();
-const CACHE_TTL = 1000 * 60 * 30; // 30 mins
-const VIDEO_CACHE_TTL = 1000 * 60 * 10; // 10 mins for signed stream URLs
+const RWA_SITE_BASE = 'https://rojgarwithankit.co.in';
+const RWA_API_BASE = 'https://api-prod.rojgarwithankit.co.in/api/v1';
 
-const UPSTREAM_BASE = 'https://vidyagram.studybeepro.site';
-const DEFAULT_USER_ID = '6ad040f0194fc7878e76a090';
-
-const UPSTREAM_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  'Referer': `${UPSTREAM_BASE}/`,
-  'Accept': 'application/json, text/plain, */*'
+const RWA_DEFAULT_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  Referer: `${RWA_SITE_BASE}/`,
+  Origin: RWA_SITE_BASE,
+  Accept: 'application/json, text/plain, */*'
 };
+
+function buildDeviceHeaders(deviceId?: string): Record<string, string> {
+  const id = deviceId || crypto.randomUUID();
+  return {
+    ...RWA_DEFAULT_HEADERS,
+    'Content-Type': 'application/json',
+    'x-device-id': id,
+    'x-device-hw-id': id,
+    'x-platform': 'web',
+    'x-os-version': 'Windows 10',
+    'x-device-model': 'Chrome 124.0.0.0',
+    'x-app-version': '0.1.0',
+    'x-app-build': '1.1.1.3-vercel'
+  };
+}
+
+const cache = new Map<string, { time: number; data: unknown }>();
+const classMetaCache = new Map<
+  string,
+  {
+    title: string;
+    ytUrl: string;
+    streamUrl: string;
+    pdfs: Array<{ id: string; title: string; pdf_link: string }>;
+    thumbnail?: string;
+    isLiveClass?: boolean;
+  }
+>();
+const pendingOtpMap = new Map<
+  string,
+  {
+    otpRequestId: string;
+    purpose: string;
+    deviceId: string;
+    maskedPhone?: string;
+    createdAt: number;
+  }
+>();
+
+const CACHE_TTL = 1000 * 60 * 15; // 15 mins
+const VIDEO_CACHE_TTL = 1000 * 60 * 10; // 10 mins
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  const ipType = net.isIP(host);
+  if (ipType === 4) {
+    const parts = host.split('.').map(Number);
+    if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  } else if (ipType === 6) {
+    if (host === '::1' || host === '::' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeRemoteUrl(rawUrl?: string): boolean {
+  const u = String(rawUrl || '').trim();
+  if (!u) return false;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (isPrivateOrLoopbackHost(parsed.hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function safeProxyFetch(
+  rawUrl: string,
+  headers: Record<string, string>,
+  maxRedirects = 4
+): Promise<globalThis.Response> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isSafeRemoteUrl(currentUrl)) {
+      throw new Error('Blocked unsafe remote URL');
+    }
+    const res = await fetch(currentUrl, { headers, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) return res;
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Too many redirects');
+}
 
 function wrapImgProxy(url?: string): string {
   const u = String(url || '').trim();
@@ -76,85 +191,56 @@ function extractYoutubeId(raw?: string): string {
   return '';
 }
 
-interface UpstreamBatchJsonCourse {
-  oldId?: string | number;
-  newId?: string | null;
-  title?: string;
-  thumbnail?: string;
-}
-
-interface UpstreamBatchItem {
-  id?: string | number;
-  _id?: string | number;
-  courseId?: string | number;
-  course_id?: string | number;
-  name?: string;
-  title?: string;
-  thumbnail?: string;
-  image?: string;
-  banner?: string;
-}
-
 interface NormalizedBatch {
   id: string;
   oldId?: string;
+  slug?: string;
   title: string;
   thumbnail: string;
   category?: string;
+  tags?: string[];
   tag?: string;
+  access?: string;
+  priceLabel?: string;
+  validityLabel?: string;
+  summary?: string;
+  hasDemo?: boolean;
+  isFree?: boolean;
 }
 
-async function getUpstreamBatchesJson(): Promise<{
-  map: Map<string, string>;
-  courses: UpstreamBatchJsonCourse[];
-}> {
-  const cacheKey = 'upstream_batches_json';
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL) {
-    return cached.data as { map: Map<string, string>; courses: UpstreamBatchJsonCourse[] };
-  }
-
-  const map = new Map<string, string>();
-  let courses: UpstreamBatchJsonCourse[] = [];
-  try {
-    const res = await fetch(`${UPSTREAM_BASE}/batches.json`, { headers: UPSTREAM_HEADERS });
-    if (res.ok) {
-      const json = (await res.json()) as { courses?: UpstreamBatchJsonCourse[] };
-      courses = Array.isArray(json.courses) ? json.courses : [];
-      for (const c of courses) {
-        if (c.oldId && c.newId) {
-          map.set(String(c.oldId).trim(), String(c.newId).trim());
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Could not load old->new batch map:', (err as Error).message);
-  }
-
-  const result = { map, courses };
-  cache.set(cacheKey, { time: Date.now(), data: result });
-  return result;
+interface RwaCategory {
+  id: string;
+  title: string;
+  tint?: string;
+  courseCount?: number;
 }
 
-async function getOldToNewCourseMap(): Promise<Map<string, string>> {
-  const { map } = await getUpstreamBatchesJson();
-  const merged = new Map<string, string>(map);
-  const { newList } = readPublicBatchesFile();
-  for (const item of newList) {
-    if (item.oldId && item.id) {
-      merged.set(String(item.oldId).trim(), String(item.id).trim());
-    }
-  }
-  return merged;
+interface RwaPaidCourseRaw {
+  id?: string | number;
+  title?: string;
+  course_name?: string;
+  name?: string;
+  slug?: string;
+  course_slug?: string;
+  thumbnailUrl?: string;
+  course_thumbnail?: string;
+  thumbnail?: string;
+  image?: string;
+  access?: string;
+  price?: { amountMinor?: number; currency?: string } | number | string;
+  validityLabel?: string;
+  tags?: string[];
+  summary?: string;
+  hasDemo?: boolean;
+  category?: string;
 }
 
-async function resolveCourseId(rawId: string): Promise<string> {
-  const trimmed = String(rawId || '').trim();
-  if (/^[a-f0-9]{24}$/i.test(trimmed)) {
-    return trimmed;
-  }
-  const map = await getOldToNewCourseMap();
-  return map.get(trimmed) || trimmed;
+interface RwaFreeCourseRaw {
+  id?: string | number;
+  title?: string;
+  categoryTitle?: string;
+  lessonCount?: number;
+  thumbnailUrl?: string;
 }
 
 const DATA_DIR = path.join(__dirname, '.data');
@@ -164,7 +250,6 @@ const PUBLIC_BATCHES_FILE = path.join(__dirname, 'public', 'batches.json');
 const DIST_BATCHES_FILE = path.join(__dirname, 'dist', 'batches.json');
 const SEED_BATCHES_FILE = path.join(__dirname, 'src', 'data', 'batches.json');
 const EDITED_BATCHES_FILE = path.join(DATA_DIR, 'edited_batches.json');
-let cachedSeedNumericIds: Set<string> | null = null;
 let lastPublicBatchesMtime = 0;
 
 function loadEditedBatchIds(): Set<string> {
@@ -195,6 +280,9 @@ interface UserAccountRecord {
   email?: string;
   firstName: string;
   token: string;
+  refreshToken?: string;
+  accessTokenExpiresAt?: string;
+  deviceId?: string;
   enrolledIds: string[];
   syncedBatches: NormalizedBatch[];
   updatedAt: string;
@@ -208,6 +296,9 @@ interface SessionRecord {
   email?: string;
   firstName: string;
   token: string;
+  refreshToken?: string;
+  accessTokenExpiresAt?: string;
+  deviceId: string;
   createdAt: string;
 }
 
@@ -252,12 +343,16 @@ function saveUserStore() {
   }
 }
 
-function saveCatalogCache(list: NormalizedBatch[]) {
+function saveCatalogCache(list: NormalizedBatch[], categories: RwaCategory[] = []) {
   try {
     ensureDataDir();
     fs.writeFileSync(
       CATALOG_CACHE_FILE,
-      JSON.stringify({ new: list, old: [], total: list.length, updatedAt: new Date().toISOString() }),
+      JSON.stringify(
+        { new: list, old: [], categories, total: list.length, updatedAt: new Date().toISOString() },
+        null,
+        2
+      ),
       'utf8'
     );
   } catch (err) {
@@ -265,42 +360,84 @@ function saveCatalogCache(list: NormalizedBatch[]) {
   }
 }
 
-function normalizeBatchTitle(title?: string): string {
-  return String(title || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+function formatPriceLabel(price?: RwaPaidCourseRaw['price'], access?: string): string | undefined {
+  if (access === 'free') return 'Free';
+  if (price && typeof price === 'object' && typeof price.amountMinor === 'number') {
+    const rupees = Math.round(price.amountMinor / 100);
+    return rupees > 0 ? `₹${rupees}` : 'Free';
+  }
+  if (typeof price === 'number' && price > 0) return `₹${price}`;
+  if (typeof price === 'string' && price.trim() && Number(price) > 0) return `₹${price.trim()}`;
+  return undefined;
 }
 
-function getLegacySeedNumericIds(): Set<string> {
-  if (cachedSeedNumericIds) return cachedSeedNumericIds;
-  const set = new Set<string>();
-  try {
-    if (fs.existsSync(SEED_BATCHES_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SEED_BATCHES_FILE, 'utf8')) as {
-        new?: Array<{ id?: string | number }>;
-      };
-      for (const item of parsed.new || []) {
-        const idStr = String(item?.id ?? '').trim();
-        if (/^\d+$/.test(idStr)) {
-          set.add(idStr);
-        }
-      }
-    }
-  } catch {}
-  cachedSeedNumericIds = set;
-  return set;
+function normalizeRwaPaidCourse(raw: RwaPaidCourseRaw): NormalizedBatch | null {
+  const id = String(raw?.id ?? '').trim();
+  const title = String(raw?.title || raw?.course_name || raw?.name || '').trim();
+  if (!id || !title) return null;
+
+  const tags = Array.isArray(raw.tags) ? raw.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+  const primaryCategory =
+    raw.category ||
+    tags.find((t) => t.toLowerCase() !== 'all courses') ||
+    tags[0] ||
+    'Rojgar With Ankit';
+  const rawThumb = String(raw.thumbnailUrl || raw.course_thumbnail || raw.thumbnail || raw.image || '').trim();
+  const access = raw.access ? String(raw.access).trim() : undefined;
+  const priceLabel = formatPriceLabel(raw.price, access);
+
+  return {
+    id,
+    ...(raw.slug || raw.course_slug ? { slug: String(raw.slug || raw.course_slug).trim() } : {}),
+    title,
+    thumbnail: formatThumbForClient(rawThumb),
+    category: primaryCategory,
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(access === 'free' ? { tag: 'FREE', isFree: true } : priceLabel ? { tag: priceLabel } : {}),
+    ...(access ? { access } : {}),
+    ...(priceLabel ? { priceLabel } : {}),
+    ...(raw.validityLabel ? { validityLabel: String(raw.validityLabel).trim() } : {}),
+    ...(raw.summary ? { summary: String(raw.summary).trim() } : {}),
+    ...(raw.hasDemo !== undefined ? { hasDemo: Boolean(raw.hasDemo) } : {})
+  };
+}
+
+function normalizeRwaFreeCourse(raw: RwaFreeCourseRaw): NormalizedBatch | null {
+  const rawId = String(raw?.id ?? '').trim();
+  const title = String(raw?.title || '').trim();
+  if (!rawId || !title) return null;
+
+  return {
+    id: rawId.startsWith('free_') ? rawId : `free_${rawId}`,
+    oldId: rawId,
+    title,
+    thumbnail: formatThumbForClient(raw.thumbnailUrl || ''),
+    category: 'Free Courses',
+    tags: ['Free Courses', ...(raw.categoryTitle && raw.categoryTitle !== title ? [raw.categoryTitle] : [])],
+    tag: 'FREE',
+    access: 'free',
+    priceLabel: 'Free',
+    isFree: true
+  };
 }
 
 function toStoredBatchRecord(batch: NormalizedBatch): Record<string, unknown> {
-  const storedId: string | number = /^\d+$/.test(batch.id) && batch.id.length <= 12 && !batch.oldId
-    ? Number(batch.id)
-    : batch.id;
   const record: Record<string, unknown> = {
-    id: storedId,
+    id: String(batch.id),
     title: batch.title,
     thumbnail: unwrapImgProxy(batch.thumbnail)
   };
   if (batch.oldId) record.oldId = batch.oldId;
+  if (batch.slug) record.slug = batch.slug;
   if (batch.category) record.category = batch.category;
+  if (batch.tags && batch.tags.length > 0) record.tags = batch.tags;
   if (batch.tag) record.tag = batch.tag;
+  if (batch.access) record.access = batch.access;
+  if (batch.priceLabel) record.priceLabel = batch.priceLabel;
+  if (batch.validityLabel) record.validityLabel = batch.validityLabel;
+  if (batch.summary) record.summary = batch.summary;
+  if (batch.hasDemo !== undefined) record.hasDemo = batch.hasDemo;
+  if (batch.isFree !== undefined) record.isFree = batch.isFree;
   return record;
 }
 
@@ -308,10 +445,18 @@ function formatBatchForClient(batch: NormalizedBatch): NormalizedBatch {
   return {
     id: String(batch.id),
     ...(batch.oldId ? { oldId: batch.oldId } : {}),
+    ...(batch.slug ? { slug: batch.slug } : {}),
     title: batch.title,
     thumbnail: formatThumbForClient(batch.thumbnail),
     ...(batch.category ? { category: batch.category } : {}),
-    ...(batch.tag ? { tag: batch.tag } : {})
+    ...(batch.tags && batch.tags.length > 0 ? { tags: batch.tags } : {}),
+    ...(batch.tag ? { tag: batch.tag } : {}),
+    ...(batch.access ? { access: batch.access } : {}),
+    ...(batch.priceLabel ? { priceLabel: batch.priceLabel } : {}),
+    ...(batch.validityLabel ? { validityLabel: batch.validityLabel } : {}),
+    ...(batch.summary ? { summary: batch.summary } : {}),
+    ...(batch.hasDemo !== undefined ? { hasDemo: batch.hasDemo } : {}),
+    ...(batch.isFree !== undefined ? { isFree: batch.isFree } : {})
   };
 }
 
@@ -327,6 +472,7 @@ function getPublicBatchesMtime(): number {
 function readPublicBatchesFile(): {
   newList: NormalizedBatch[];
   oldList: NormalizedBatch[];
+  categories: RwaCategory[];
 } {
   const candidates = [PUBLIC_BATCHES_FILE, DIST_BATCHES_FILE, SEED_BATCHES_FILE];
   for (const filePath of candidates) {
@@ -335,6 +481,7 @@ function readPublicBatchesFile(): {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
         new?: Array<Record<string, unknown>>;
         old?: Array<Record<string, unknown>>;
+        categories?: RwaCategory[];
       };
       const normalizeList = (arr?: Array<Record<string, unknown>>): NormalizedBatch[] => {
         if (!Array.isArray(arr)) return [];
@@ -344,11 +491,22 @@ function readPublicBatchesFile(): {
           const id = String(item.id ?? '').trim();
           const title = String(item.title ?? '').trim();
           if (!id || !title) continue;
-          const oldId = item.oldId ? String(item.oldId).trim() : undefined;
-          const thumbnail = String(item.thumbnail ?? '').trim();
-          const category = item.category ? String(item.category).trim() : undefined;
-          const tag = item.tag ? String(item.tag).trim() : undefined;
-          out.push({ id, oldId, title, thumbnail, category, tag });
+          out.push({
+            id,
+            oldId: item.oldId ? String(item.oldId).trim() : undefined,
+            slug: item.slug ? String(item.slug).trim() : undefined,
+            title,
+            thumbnail: String(item.thumbnail ?? '').trim(),
+            category: item.category ? String(item.category).trim() : undefined,
+            tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+            tag: item.tag ? String(item.tag).trim() : undefined,
+            access: item.access ? String(item.access).trim() : undefined,
+            priceLabel: item.priceLabel ? String(item.priceLabel).trim() : undefined,
+            validityLabel: item.validityLabel ? String(item.validityLabel).trim() : undefined,
+            summary: item.summary ? String(item.summary).trim() : undefined,
+            hasDemo: item.hasDemo !== undefined ? Boolean(item.hasDemo) : undefined,
+            isFree: item.isFree !== undefined ? Boolean(item.isFree) : undefined
+          });
         }
         return out;
       };
@@ -357,16 +515,21 @@ function readPublicBatchesFile(): {
       }
       return {
         newList: normalizeList(parsed.new),
-        oldList: normalizeList(parsed.old)
+        oldList: normalizeList(parsed.old),
+        categories: Array.isArray(parsed.categories) ? parsed.categories : []
       };
     } catch (err) {
       console.warn(`Could not read ${filePath}:`, (err as Error).message);
     }
   }
-  return { newList: [], oldList: [] };
+  return { newList: [], oldList: [], categories: [] };
 }
 
-function writePublicBatchesFile(list: NormalizedBatch[], oldList: NormalizedBatch[] = []) {
+function writePublicBatchesFile(
+  list: NormalizedBatch[],
+  oldList: NormalizedBatch[] = [],
+  categories: RwaCategory[] = []
+) {
   try {
     const publicDir = path.dirname(PUBLIC_BATCHES_FILE);
     if (!fs.existsSync(publicDir)) {
@@ -378,7 +541,10 @@ function writePublicBatchesFile(list: NormalizedBatch[], oldList: NormalizedBatc
     if (oldList.length > 0) {
       payload.old = oldList.map(toStoredBatchRecord);
     }
-    const serialized = `${JSON.stringify(payload, null, 4)}\n`;
+    if (categories.length > 0) {
+      payload.categories = categories;
+    }
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
     const tmpFile = `${PUBLIC_BATCHES_FILE}.tmp`;
     fs.writeFileSync(tmpFile, serialized, 'utf8');
     fs.renameSync(tmpFile, PUBLIC_BATCHES_FILE);
@@ -391,10 +557,10 @@ function writePublicBatchesFile(list: NormalizedBatch[], oldList: NormalizedBatc
     }
 
     const clientList = list.map(formatBatchForClient);
-    saveCatalogCache(clientList);
+    saveCatalogCache(clientList, categories);
     cache.set('live_batches_public', {
       time: Date.now(),
-      data: { new: clientList, old: [], total: clientList.length }
+      data: { new: clientList, old: [], categories, total: clientList.length }
     });
   } catch (err) {
     console.warn('Could not persist public/batches.json:', (err as Error).message);
@@ -403,75 +569,47 @@ function writePublicBatchesFile(list: NormalizedBatch[], oldList: NormalizedBatc
 
 function upsertBatchesInPublicFile(
   incoming: NormalizedBatch[],
-  options: { markCustomEdit?: boolean; prependNew?: boolean; pruneObsoleteSeed?: boolean } = {}
+  options: {
+    markCustomEdit?: boolean;
+    prependNew?: boolean;
+    replaceWithUpstream?: boolean;
+    categories?: RwaCategory[];
+  } = {}
 ): NormalizedBatch[] {
-  const { markCustomEdit = false, prependNew = false, pruneObsoleteSeed = false } = options;
-  const { newList: existingList, oldList } = readPublicBatchesFile();
+  const { markCustomEdit = false, prependNew = false, replaceWithUpstream = false, categories } = options;
+  const { newList: existingList, oldList, categories: existingCategories } = readPublicBatchesFile();
+  const effectiveCategories = categories && categories.length > 0 ? categories : existingCategories;
+
   if (!Array.isArray(incoming) || incoming.length === 0) {
     return existingList.map(formatBatchForClient);
   }
 
-  const working: NormalizedBatch[] = existingList.map((b) => ({
-    ...b,
-    thumbnail: unwrapImgProxy(b.thumbnail)
-  }));
-  const seedNumericIds = getLegacySeedNumericIds();
-  let changed = false;
+  // When refreshing from live RWA catalog, keep only custom-edited items + incoming RWA items
+  const working: NormalizedBatch[] = replaceWithUpstream
+    ? existingList
+        .filter((b) => locallyEditedBatchIds.has(b.id))
+        .map((b) => ({ ...b, thumbnail: unwrapImgProxy(b.thumbnail) }))
+    : existingList.map((b) => ({ ...b, thumbnail: unwrapImgProxy(b.thumbnail) }));
 
-  const findIndexForIncoming = (item: NormalizedBatch): number => {
-    const targetId = String(item.id).trim();
-    const targetOldId = item.oldId ? String(item.oldId).trim() : '';
-
-    const exactIdx = working.findIndex(
-      (b) =>
-        b.id === targetId ||
-        (b.oldId && b.oldId === targetId) ||
-        (targetOldId !== '' && (b.id === targetOldId || b.oldId === targetOldId))
-    );
-    if (exactIdx !== -1) return exactIdx;
-
-    if (pruneObsoleteSeed && /^[a-f0-9]{24}$/i.test(targetId)) {
-      const normIncomingTitle = normalizeBatchTitle(item.title);
-      if (normIncomingTitle) {
-        return working.findIndex(
-          (b) =>
-            seedNumericIds.has(b.id) &&
-            /^\d+$/.test(b.id) &&
-            normalizeBatchTitle(b.title) === normIncomingTitle
-        );
-      }
-    }
-    return -1;
-  };
+  let changed = replaceWithUpstream;
 
   for (const rawItem of incoming) {
     if (!rawItem || !rawItem.id || !rawItem.title) continue;
     const itemId = String(rawItem.id).trim();
     const itemTitle = String(rawItem.title).trim();
     const itemThumb = unwrapImgProxy(rawItem.thumbnail);
-    const itemOldId = rawItem.oldId ? String(rawItem.oldId).trim() : undefined;
-    const itemCategory = rawItem.category ? String(rawItem.category).trim() : undefined;
-    const itemTag = rawItem.tag ? String(rawItem.tag).trim() : undefined;
 
     if (markCustomEdit) {
       locallyEditedBatchIds.add(itemId);
     }
 
-    const idx = findIndexForIncoming({
-      id: itemId,
-      oldId: itemOldId,
-      title: itemTitle,
-      thumbnail: itemThumb
-    });
-
+    const idx = working.findIndex((b) => b.id === itemId);
     if (idx === -1) {
       const newEntry: NormalizedBatch = {
+        ...rawItem,
         id: itemId,
-        ...(itemOldId ? { oldId: itemOldId } : {}),
         title: itemTitle,
-        thumbnail: itemThumb,
-        ...(itemCategory ? { category: itemCategory } : {}),
-        ...(itemTag ? { tag: itemTag } : {})
+        thumbnail: itemThumb
       };
       if (prependNew) {
         working.unshift(newEntry);
@@ -481,53 +619,19 @@ function upsertBatchesInPublicFile(
       changed = true;
     } else {
       const current = working[idx];
-      const upgradedOldId =
-        current.id !== itemId && /^\d+$/.test(current.id)
-          ? current.id
-          : itemOldId || current.oldId;
       const isLocallyLocked = !markCustomEdit && locallyEditedBatchIds.has(current.id);
       if (isLocallyLocked) continue;
 
-      const isPlaceholderTitle = itemTitle.startsWith('Vidyagram Batch (') && !current.title.startsWith('Vidyagram Batch (');
-      const nextTitle = isPlaceholderTitle ? current.title : itemTitle || current.title;
-      const nextThumb = markCustomEdit ? itemThumb : itemThumb || current.thumbnail;
-      const nextCategory = markCustomEdit ? itemCategory ?? current.category : itemCategory || current.category;
-      const nextTag = markCustomEdit ? itemTag ?? current.tag : itemTag || current.tag;
-
-      if (
-        current.id !== itemId ||
-        current.title !== nextTitle ||
-        current.thumbnail !== nextThumb ||
-        (upgradedOldId || undefined) !== (current.oldId || undefined) ||
-        (nextCategory || undefined) !== (current.category || undefined) ||
-        (nextTag || undefined) !== (current.tag || undefined)
-      ) {
-        working[idx] = {
-          id: itemId,
-          ...(upgradedOldId ? { oldId: upgradedOldId } : {}),
-          title: nextTitle,
-          thumbnail: nextThumb,
-          ...(nextCategory ? { category: nextCategory } : {}),
-          ...(nextTag ? { tag: nextTag } : {})
-        };
-        changed = true;
-      }
+      const updated: NormalizedBatch = {
+        ...current,
+        ...rawItem,
+        id: itemId,
+        title: itemTitle || current.title,
+        thumbnail: markCustomEdit ? itemThumb : itemThumb || current.thumbnail
+      };
+      working[idx] = updated;
+      changed = true;
     }
-  }
-
-  let finalList = working;
-  if (pruneObsoleteSeed && incoming.length > 0) {
-    const incomingIds = new Set(incoming.map((b) => String(b.id).trim()));
-    const filtered = working.filter((b) => {
-      if (incomingIds.has(b.id)) return true;
-      if (locallyEditedBatchIds.has(b.id)) return true;
-      if (seedNumericIds.has(b.id) && /^\d+$/.test(b.id)) {
-        changed = true;
-        return false;
-      }
-      return true;
-    });
-    finalList = filtered;
   }
 
   if (markCustomEdit) {
@@ -535,10 +639,10 @@ function upsertBatchesInPublicFile(
   }
 
   if (changed) {
-    writePublicBatchesFile(finalList, oldList);
+    writePublicBatchesFile(working, oldList, effectiveCategories);
   }
 
-  return finalList.map(formatBatchForClient);
+  return working.map(formatBatchForClient);
 }
 
 function getAccountKey(userId?: string, mobile?: string, email?: string): string {
@@ -572,42 +676,6 @@ function findAccountRecord(params: {
   return null;
 }
 
-const COMBO_SUB_BATCH_MAP: Record<string, string[]> = {
-  // ⚔️ प्रहार COMBO BATCH (By Team Vidyagram) 🏆
-  '6ad5fa05308a95d039c346d7': [
-    '6ad5f9ce308a95d039c32feb',
-    '6ad5f9d1308a95d039c3313f',
-    '6ad5f9d7308a95d039c33405',
-    '6ad5fa0d308a95d039c347e3',
-    '6ad5f9ea308a95d039c33b8c',
-    '6ad5f9e8308a95d039c33a7b',
-    '6ad5f9d4308a95d039c332e4'
-  ],
-  // ⚔️ प्रहार 2.0 COMBO BATCH (By Team Vidyagram) 🏆
-  '6af226e8575079017e4f82b5': [
-    '6ad5fa17308a95d039c34fcd',
-    '6ad5fa18308a95d039c350bc',
-    '6ad5fa1a308a95d039c3521f',
-    '6ad5fa25308a95d039c35407',
-    '6ad5fc155d6ddda93f0f52ec'
-  ],
-  // ⚔️ प्रहार 3.0 Combo Batch (By Team Vidyagram) 🏆
-  '6af226f677293308179d84d1': [
-    '6ad5fa87308a95d039c3810f',
-    '6ad5fa88308a95d039c3816f',
-    '6ad5fa88308a95d039c381d9',
-    '6ad5fa90308a95d039c383fc',
-    '6ad5fa8b308a95d039c382f3',
-    '6ad5fa8c308a95d039c38349'
-  ],
-  // 3 in 1 Mastery Course By Aditya Sir
-  '6af18ccb26cfab8d7c4459ca': [
-    '6ad5fa96308a95d039c387f6',
-    '6ad5fa96308a95d039c38833',
-    '6ad5fa97308a95d039c3886e'
-  ]
-};
-
 function mergeUniqueIds(...groups: Array<Array<string | number> | undefined>): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -633,22 +701,16 @@ function mergeBatches(...lists: Array<NormalizedBatch[] | undefined>): Normalize
       if (!id) continue;
       const existing = map.get(id);
       if (!existing) {
-        map.set(id, {
-          id,
-          oldId: item.oldId,
-          title: item.title,
-          thumbnail: item.thumbnail,
-          category: item.category,
-          tag: item.tag
-        });
+        map.set(id, { ...item, id });
       } else {
         map.set(id, {
+          ...existing,
+          ...item,
           id,
-          oldId: existing.oldId || item.oldId,
-          title: existing.title && !existing.title.startsWith('Vidyagram Batch (') ? existing.title : item.title || existing.title,
-          thumbnail: existing.thumbnail || item.thumbnail,
-          category: existing.category || item.category,
-          tag: existing.tag || item.tag
+          title: item.title || existing.title,
+          thumbnail: item.thumbnail || existing.thumbnail,
+          category: item.category || existing.category,
+          tags: item.tags?.length ? item.tags : existing.tags
         });
       }
     }
@@ -656,73 +718,36 @@ function mergeBatches(...lists: Array<NormalizedBatch[] | undefined>): Normalize
   return Array.from(map.values());
 }
 
-function extractCourseArray(raw: unknown, depth = 0): UpstreamBatchItem[] {
-  if (depth > 5 || !raw) return [];
-  if (Array.isArray(raw)) {
-    return raw as UpstreamBatchItem[];
-  }
+function extractCourseArray(raw: unknown): Array<Record<string, unknown>> {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
   if (typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
-    const candidateKeys = [
-      'courses',
-      'batches',
-      'data',
-      'list',
-      'my_courses',
-      'enrolledCourses',
-      'results',
-      'items'
-    ];
-    for (const key of candidateKeys) {
-      const val = obj[key];
-      if (!val) continue;
-      if (Array.isArray(val)) return val as UpstreamBatchItem[];
-      if (typeof val === 'object') {
-        const nested = extractCourseArray(val, depth + 1);
-        if (nested.length > 0) return nested;
-      }
+    for (const key of ['items', 'courses', 'batches', 'data', 'list']) {
+      if (Array.isArray(obj[key])) return obj[key] as Array<Record<string, unknown>>;
     }
   }
   return [];
 }
 
-function normalizeRawCourseItems(raw: unknown, reverseOldMap?: Map<string, string>): NormalizedBatch[] {
+function normalizeRawCourseItems(raw: unknown): NormalizedBatch[] {
   const arr = extractCourseArray(raw);
-
   const out: NormalizedBatch[] = [];
   for (const item of arr) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as UpstreamBatchItem & {
-      courseName?: string;
-      course_name?: string;
-      oldId?: string | number;
-      category?: string;
-      tag?: string;
-    };
-    const id = String(rec.id || rec._id || rec.courseId || rec.course_id || '').trim();
-    if (!id) continue;
-    const rawTitle = String(rec.name || rec.title || rec.courseName || rec.course_name || '').trim();
-    const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
-    const rawThumb = String(rec.thumbnail || rec.image || rec.banner || '').trim();
-    const proxiedThumb = formatThumbForClient(rawThumb);
-    const oldId = rec.oldId ? String(rec.oldId).trim() : reverseOldMap?.get(id);
-    const category = rec.category ? String(rec.category).trim() : undefined;
-    const tag = rec.tag ? String(rec.tag).trim() : undefined;
-    out.push({
-      id,
-      ...(oldId ? { oldId } : {}),
-      title,
-      thumbnail: proxiedThumb,
-      ...(category ? { category } : {}),
-      ...(tag ? { tag } : {})
-    });
+    const normalized = normalizeRwaPaidCourse(item as RwaPaidCourseRaw);
+    if (normalized) out.push(normalized);
   }
   return out;
 }
 
 function resolveSessionFromReq(req: Request): SessionRecord | null {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerSession = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
   const sessionId = String(
     req.headers['x-session-id'] ||
+      bearerSession ||
       req.query.session_id ||
       (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
       ''
@@ -731,187 +756,265 @@ function resolveSessionFromReq(req: Request): SessionRecord | null {
   return userStore.sessions[sessionId] || null;
 }
 
-function resolveEffectiveUserId(req: Request): string {
-  const session = resolveSessionFromReq(req);
-  const candidate = String(
-    session?.userId || req.query.user_id || req.query.userId || ''
-  ).trim();
-  // Upstream Vidyagram folder/playback endpoints require a 24-char ObjectId userId;
-  // fall back to DEFAULT_USER_ID when the logged-in identifier is an email or mobile string.
-  if (candidate && /^[a-f0-9]{24}$/i.test(candidate)) {
-    return candidate;
-  }
-  return DEFAULT_USER_ID;
+function toClientSession(session: SessionRecord, syncedAt?: string) {
+  return {
+    sessionId: session.sessionId,
+    userId: session.userId,
+    mobile: session.mobile,
+    email: session.email || '',
+    firstName: session.firstName,
+    syncedAt: syncedAt || session.createdAt
+  };
 }
 
-async function fetchAllUpstreamBatches(): Promise<NormalizedBatch[]> {
-  const PAGE_LIMIT = 200;
-  const MAX_PAGES = 25;
-
-  const [{ map: oldMap, courses: jsonCourses }] = await Promise.all([getUpstreamBatchesJson()]);
-
-  const reverseOldMap = new Map<string, string>();
-  for (const [oldId, newId] of oldMap.entries()) {
-    if (!reverseOldMap.has(newId)) {
-      reverseOldMap.set(newId, oldId);
-    }
+async function rwaFetchJson<T = Record<string, unknown>>(
+  endpoint: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    token?: string;
+    deviceId?: string;
+  } = {}
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const url = endpoint.startsWith('http') ? endpoint : `${RWA_API_BASE}${endpoint}`;
+  const headers: Record<string, string> = {
+    ...buildDeviceHeaders(options.deviceId)
+  };
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
   }
 
-  const batchMap = new Map<string, NormalizedBatch>();
-
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    const offset = (page - 1) * PAGE_LIMIT;
-    const params = new URLSearchParams({
-      page: String(page),
-      limit: String(PAGE_LIMIT),
-      offset: String(offset),
-      all: '1'
-    });
-
-    const url = `${UPSTREAM_BASE}/batches.php?${params.toString()}`;
-
-    const phpRes = await fetch(url, { headers: UPSTREAM_HEADERS });
-    if (!phpRes.ok) {
-      if (page === 1) {
-        throw new Error(`Upstream batches.php returned ${phpRes.status}`);
-      }
-      break;
-    }
-
-    const json = (await phpRes.json()) as
-      | UpstreamBatchItem[]
-      | {
-          state?: number;
-          msg?: string;
-          total?: number;
-          totalCount?: number;
-          totalPages?: number;
-          hasMore?: boolean;
-          has_more?: boolean;
-          nextPage?: number | null;
-          data?: UpstreamBatchItem[] | { courses?: UpstreamBatchItem[]; batches?: UpstreamBatchItem[]; list?: UpstreamBatchItem[] };
-          courses?: UpstreamBatchItem[];
-          batches?: UpstreamBatchItem[];
-          results?: UpstreamBatchItem[];
-        };
-
-    const rawItems: UpstreamBatchItem[] = Array.isArray(json)
-      ? json
-      : Array.isArray(json.data)
-      ? json.data
-      : Array.isArray(json.data?.courses)
-      ? json.data.courses
-      : Array.isArray(json.data?.batches)
-      ? json.data.batches
-      : Array.isArray(json.data?.list)
-      ? json.data.list
-      : Array.isArray(json.courses)
-      ? json.courses
-      : Array.isArray(json.batches)
-      ? json.batches
-      : Array.isArray(json.results)
-      ? json.results
-      : [];
-
-    if (rawItems.length === 0) {
-      break;
-    }
-
-    let addedThisPage = 0;
-    for (const item of rawItems) {
-      if (!item || typeof item !== 'object') continue;
-      const id = String(item.id || item._id || item.courseId || item.course_id || '').trim();
-      if (!id) continue;
-
-      const rawTitle = String(item.name || item.title || '').trim();
-      const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
-      const rawThumb = String(item.thumbnail || item.image || item.banner || '').trim();
-
-      if (!batchMap.has(id)) {
-        batchMap.set(id, {
-          id,
-          oldId: reverseOldMap.get(id),
-          title,
-          thumbnail: wrapImgProxy(rawThumb)
-        });
-        addedThisPage++;
-      }
-    }
-
-    // Stop if upstream returned no new batches (e.g., endpoint ignores pagination and repeats page 1)
-    if (addedThisPage === 0) {
-      break;
-    }
-
-    if (!Array.isArray(json)) {
-      const total = Number(json.total ?? json.totalCount ?? 0);
-      const totalPages = Number(json.totalPages ?? 0);
-      const explicitHasMore = json.hasMore ?? json.has_more;
-
-      if (explicitHasMore === false) break;
-      if (totalPages > 0 && page >= totalPages) break;
-      if (total > 0 && batchMap.size >= total) break;
-      if (explicitHasMore !== true && !json.nextPage && rawItems.length < PAGE_LIMIT) {
-        break;
-      }
-    } else if (rawItems.length < PAGE_LIMIT) {
-      break;
-    }
-  }
-
-  // Merge any additional public courses listed in batches.json not already present from batches.php
-  for (const c of jsonCourses) {
-    const resolvedId = String(c.newId || c.oldId || '').trim();
-    const title = String(c.title || '').trim();
-    if (!resolvedId || !/^[a-f0-9]{24}$/i.test(resolvedId) || !title) continue;
-    if (batchMap.has(resolvedId)) continue;
-
-    batchMap.set(resolvedId, {
-      id: resolvedId,
-      oldId: c.oldId ? String(c.oldId).trim() : undefined,
-      title,
-      thumbnail: wrapImgProxy(c.thumbnail)
-    });
-  }
-
-  return Array.from(batchMap.values());
-}
-
-async function fetchUserSpecificBatches(userId: string, token?: string): Promise<NormalizedBatch[]> {
-  if (!userId || userId === DEFAULT_USER_ID) return [];
+  const res = await fetch(url, {
+    method: options.method || 'GET',
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {})
+  });
+  const text = await res.text();
+  let parsed: T | null = null;
   try {
-    const oldMap = await getOldToNewCourseMap();
-    const reverseOldMap = new Map<string, string>();
-    for (const [oldId, newId] of oldMap.entries()) {
-      if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
-    }
-    const headers: Record<string, string> = { ...UPSTREAM_HEADERS };
-    const params = new URLSearchParams({
-      userId,
-      user_id: userId,
-      page: '1',
-      limit: '200',
-      all: '1'
-    });
-    if (token) {
-      params.set('token', token);
-      headers.Authorization = `Bearer ${token}`;
-    }
-    const res = await fetch(`${UPSTREAM_BASE}/batches.php?${params.toString()}`, { headers });
-    if (!res.ok) return [];
-    const json = await res.json();
-    return normalizeRawCourseItems(json, reverseOldMap);
+    parsed = text ? (JSON.parse(text) as T) : null;
   } catch {
-    return [];
+    parsed = null;
   }
+  return { ok: res.ok, status: res.status, data: parsed };
 }
 
-// API: Live Batches list directly from upstream server (persisted to public/batches.json on add/update)
+async function ensureFreshSessionToken(session: SessionRecord): Promise<SessionRecord> {
+  if (!session.token) return session;
+  const expMs = session.accessTokenExpiresAt ? Date.parse(session.accessTokenExpiresAt) : NaN;
+  if (Number.isFinite(expMs) && expMs - Date.now() <= 60_000 && session.refreshToken) {
+    try {
+      const refreshRes = await rwaFetchJson<{
+        accessToken?: string;
+        refreshToken?: string;
+        accessTokenExpiresAt?: string;
+        session?: {
+          accessToken?: string;
+          refreshToken?: string;
+          accessTokenExpiresAt?: string;
+        };
+      }>('/app/auth/token/refresh', {
+        method: 'POST',
+        body: { refreshToken: session.refreshToken },
+        deviceId: session.deviceId
+      });
+      if (refreshRes.ok && refreshRes.data) {
+        const nextAccess = refreshRes.data.accessToken || refreshRes.data.session?.accessToken;
+        const nextRefresh = refreshRes.data.refreshToken || refreshRes.data.session?.refreshToken;
+        const nextExp =
+          refreshRes.data.accessTokenExpiresAt || refreshRes.data.session?.accessTokenExpiresAt;
+        if (nextAccess) {
+          session.token = nextAccess;
+          if (nextRefresh) session.refreshToken = nextRefresh;
+          if (nextExp) session.accessTokenExpiresAt = nextExp;
+          const acc = userStore.accounts[session.accountKey];
+          if (acc) {
+            acc.token = session.token;
+            acc.refreshToken = session.refreshToken;
+            acc.accessTokenExpiresAt = session.accessTokenExpiresAt;
+            acc.updatedAt = new Date().toISOString();
+          }
+          saveUserStore();
+        }
+      }
+    } catch {}
+  }
+  return session;
+}
+
+async function fetchRwaCourseCatalog(): Promise<{
+  batches: NormalizedBatch[];
+  categories: RwaCategory[];
+}> {
+  const paidCourses: NormalizedBatch[] = [];
+  const seenIds = new Set<string>();
+  let cursor: string | null = null;
+
+  for (let page = 0; page < 15; page++) {
+    const q = new URLSearchParams({ limit: '50' });
+    if (cursor) q.set('cursor', cursor);
+    const res = await fetch(`${RWA_API_BASE}/digital-courses/paid-courses?${q.toString()}`, {
+      headers: RWA_DEFAULT_HEADERS
+    });
+    if (!res.ok) {
+      if (page === 0) throw new Error(`Rojgar With Ankit courses API returned ${res.status}`);
+      break;
+    }
+    const json = (await res.json()) as { items?: RwaPaidCourseRaw[]; nextCursor?: string | null };
+    const items = Array.isArray(json.items) ? json.items : [];
+    for (const raw of items) {
+      const norm = normalizeRwaPaidCourse(raw);
+      if (!norm || seenIds.has(norm.id)) continue;
+      seenIds.add(norm.id);
+      paidCourses.push(norm);
+    }
+    if (!json.nextCursor || items.length === 0) break;
+    cursor = json.nextCursor;
+  }
+
+  // Fetch RWA Free Courses
+  const freeCourses: NormalizedBatch[] = [];
+  try {
+    const freeRes = await fetch(`${RWA_API_BASE}/web/courses/free`, { headers: RWA_DEFAULT_HEADERS });
+    if (freeRes.ok) {
+      const freeJson = (await freeRes.json()) as { items?: RwaFreeCourseRaw[] };
+      for (const raw of freeJson.items || []) {
+        const norm = normalizeRwaFreeCourse(raw);
+        if (!norm || seenIds.has(norm.id)) continue;
+        seenIds.add(norm.id);
+        freeCourses.push(norm);
+      }
+    }
+  } catch (err) {
+    console.warn('Could not fetch RWA free courses:', (err as Error).message);
+  }
+
+  // Fetch RWA Categories
+  let categories: RwaCategory[] = [];
+  try {
+    const catRes = await fetch(`${RWA_API_BASE}/digital-courses/paid-courses/categories`, {
+      headers: RWA_DEFAULT_HEADERS
+    });
+    if (catRes.ok) {
+      const catJson = (await catRes.json()) as { items?: RwaCategory[] };
+      categories = Array.isArray(catJson.items) ? catJson.items : [];
+    }
+  } catch {}
+
+  return {
+    batches: [...paidCourses, ...freeCourses],
+    categories
+  };
+}
+
+async function fetchRwaUserAccountData(
+  accessToken: string,
+  deviceId: string
+): Promise<{
+  user?: { id?: string; name?: string; phone?: string; email?: string };
+  enrolledIds: string[];
+  userBatches: NormalizedBatch[];
+}> {
+  const enrolledIds: string[] = [];
+  const userBatches: NormalizedBatch[] = [];
+  const seenBatchIds = new Set<string>();
+  let userProfile: { id?: string; name?: string; phone?: string; email?: string } | undefined;
+
+  try {
+    const meRes = await rwaFetchJson<{
+      id?: string;
+      name?: string;
+      firstName?: string;
+      phone?: string;
+      mobile?: string;
+      email?: string;
+      user?: { id?: string; name?: string; phone?: string; email?: string };
+    }>('/app/me', { token: accessToken, deviceId });
+    if (meRes.ok && meRes.data) {
+      const u = meRes.data.user || meRes.data;
+      userProfile = {
+        id: u.id ? String(u.id) : undefined,
+        name: (u as { name?: string; firstName?: string }).name || (u as { firstName?: string }).firstName,
+        phone: (u as { phone?: string; mobile?: string }).phone || (u as { mobile?: string }).mobile,
+        email: u.email
+      };
+    }
+  } catch {}
+
+  try {
+    const idsRes = await rwaFetchJson<{ ids?: Array<string | number> }>('/app/me/course-ids', {
+      token: accessToken,
+      deviceId
+    });
+    if (idsRes.ok && Array.isArray(idsRes.data?.ids)) {
+      for (const id of idsRes.data.ids) {
+        const s = String(id).trim();
+        if (s && !enrolledIds.includes(s)) enrolledIds.push(s);
+      }
+    }
+  } catch {}
+
+  try {
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page++) {
+      const q = new URLSearchParams({ kind: 'course', free: 'include', limit: '50' });
+      if (cursor) q.set('cursor', cursor);
+      const coursesRes = await rwaFetchJson<{
+        items?: RwaPaidCourseRaw[];
+        nextCursor?: string | null;
+      }>(`/app/me/courses?${q.toString()}`, { token: accessToken, deviceId });
+
+      if (!coursesRes.ok || !coursesRes.data) break;
+      const items = Array.isArray(coursesRes.data.items) ? coursesRes.data.items : [];
+      for (const raw of items) {
+        const norm = normalizeRwaPaidCourse(raw);
+        if (!norm) continue;
+        if (!enrolledIds.includes(norm.id)) enrolledIds.push(norm.id);
+        if (!seenBatchIds.has(norm.id)) {
+          seenBatchIds.add(norm.id);
+          userBatches.push(norm);
+        }
+      }
+      if (!coursesRes.data.nextCursor || items.length === 0) break;
+      cursor = coursesRes.data.nextCursor;
+    }
+  } catch {}
+
+  return { user: userProfile, enrolledIds, userBatches };
+}
+
+async function rwaPaidCourseGet<T = Record<string, unknown>>(
+  subPath: string,
+  session: SessionRecord | null
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const pathSuffix = subPath.startsWith('/') ? subPath : `/${subPath}`;
+  const publicRes = await rwaFetchJson<T & { error?: { code?: string; message?: string } }>(
+    `/digital-courses/paid-courses${pathSuffix}`,
+    { deviceId: session?.deviceId }
+  );
+
+  if (publicRes.ok) {
+    return publicRes;
+  }
+
+  const errCode = (publicRes.data as { error?: { code?: string } } | null)?.error?.code;
+  if (session?.token && (publicRes.status === 404 || publicRes.status === 401 || errCode === 'COURSE_OWNERS_ONLY')) {
+    const fresh = await ensureFreshSessionToken(session);
+    return rwaFetchJson<T>(`/digital-courses/paid-courses/owned${pathSuffix}`, {
+      token: fresh.token,
+      deviceId: fresh.deviceId
+    });
+  }
+
+  return publicRes;
+}
+
+// API: Live Rojgar With Ankit Batches Catalog
 app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) => {
   const publicCacheKey = 'live_batches_public';
   const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-  const session = resolveSessionFromReq(req);
-  const requestedUserId = String(session?.userId || req.query.user_id || '').trim();
+  const rawSession = resolveSessionFromReq(req);
+  const session = rawSession ? await ensureFreshSessionToken(rawSession) : null;
 
   const fileMtime = getPublicBatchesMtime();
   const cached = cache.get(publicCacheKey);
@@ -922,68 +1025,70 @@ app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) =
     fileMtime <= lastPublicBatchesMtime;
 
   let publicList: NormalizedBatch[] = [];
+  let categories: RwaCategory[] = [];
+
   if (cacheStillFresh) {
-    publicList = (cached.data as { new: NormalizedBatch[] }).new || [];
+    const cachedObj = cached.data as { new: NormalizedBatch[]; categories?: RwaCategory[] };
+    publicList = cachedObj.new || [];
+    categories = cachedObj.categories || [];
   } else {
     try {
-      const upstreamList = await fetchAllUpstreamBatches();
-      if (upstreamList.length > 0) {
-        publicList = upsertBatchesInPublicFile(upstreamList, { pruneObsoleteSeed: true });
-        cache.set(publicCacheKey, { time: Date.now(), data: { new: publicList, old: [], total: publicList.length } });
+      const liveCatalog = await fetchRwaCourseCatalog();
+      categories = liveCatalog.categories;
+      if (liveCatalog.batches.length > 0) {
+        publicList = upsertBatchesInPublicFile(liveCatalog.batches, {
+          replaceWithUpstream: true,
+          categories
+        });
+        cache.set(publicCacheKey, {
+          time: Date.now(),
+          data: { new: publicList, old: [], categories, total: publicList.length }
+        });
       } else {
-        publicList = readPublicBatchesFile().newList.map(formatBatchForClient);
+        const local = readPublicBatchesFile();
+        publicList = local.newList.map(formatBatchForClient);
+        categories = local.categories;
       }
     } catch (err: unknown) {
       const error = err as Error;
-      console.warn('Upstream batches fetch failed, falling back to public/batches.json:', error.message);
+      console.warn('Upstream RWA catalog fetch failed, using fallback:', error.message);
 
-      publicList = readPublicBatchesFile().newList.map(formatBatchForClient);
+      const local = readPublicBatchesFile();
+      publicList = local.newList.map(formatBatchForClient);
+      categories = local.categories;
 
       if (publicList.length === 0 && fs.existsSync(CATALOG_CACHE_FILE)) {
         try {
-          const cachedDisk = JSON.parse(fs.readFileSync(CATALOG_CACHE_FILE, 'utf8')) as { new?: NormalizedBatch[] };
+          const cachedDisk = JSON.parse(fs.readFileSync(CATALOG_CACHE_FILE, 'utf8')) as {
+            new?: NormalizedBatch[];
+            categories?: RwaCategory[];
+          };
           if (Array.isArray(cachedDisk.new) && cachedDisk.new.length > 0) {
             publicList = cachedDisk.new.map(formatBatchForClient);
+            categories = cachedDisk.categories || [];
           }
         } catch {}
       }
 
       if (publicList.length === 0) {
-        return res.status(500).json({ error: 'Failed to fetch batches', message: error.message });
+        return res.status(500).json({ error: 'Failed to fetch Rojgar With Ankit batches', message: error.message });
       }
     }
   }
 
-  // Additively merge any synced account batches without ever filtering out public batches
   let userBatches: NormalizedBatch[] = [];
   let userEnrolledIds: string[] = [];
-  if (requestedUserId) {
-    const inferredEmail = requestedUserId.includes('@') ? requestedUserId : session?.email;
-    const accountKey = getAccountKey(requestedUserId, session?.mobile, inferredEmail);
-    const account = findAccountRecord({
-      accountKey,
-      userId: requestedUserId,
-      mobile: session?.mobile,
-      email: inferredEmail
-    });
-    const publicIdSet = new Set(publicList.map((b) => String(b.id)));
-    const liveUserBatches = await fetchUserSpecificBatches(requestedUserId, session?.token || account?.token);
-    const isFilteredUserList =
-      liveUserBatches.length > 0 && publicList.length > 0 && liveUserBatches.length < publicList.length;
-    const discoveredAccountBatches = isFilteredUserList
-      ? liveUserBatches
-      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
 
-    userBatches = mergeBatches(account?.syncedBatches, discoveredAccountBatches);
-    userEnrolledIds = mergeUniqueIds(
-      account?.enrolledIds,
-      discoveredAccountBatches.map((b) => b.id)
-    );
+  if (session?.token) {
+    const account = userStore.accounts[session.accountKey];
+    const liveAccount = await fetchRwaUserAccountData(session.token, session.deviceId);
+    userBatches = mergeBatches(account?.syncedBatches, liveAccount.userBatches);
+    userEnrolledIds = mergeUniqueIds(account?.enrolledIds, liveAccount.enrolledIds);
 
     if (userBatches.length > 0) {
-      publicList = upsertBatchesInPublicFile(userBatches);
+      publicList = upsertBatchesInPublicFile(userBatches, { categories });
     }
-    if (account && discoveredAccountBatches.length > 0) {
+    if (account && (liveAccount.userBatches.length > 0 || liveAccount.enrolledIds.length > 0)) {
       account.syncedBatches = userBatches;
       account.enrolledIds = userEnrolledIds;
       account.updatedAt = new Date().toISOString();
@@ -995,8 +1100,9 @@ app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) =
   return res.json({
     new: merged,
     old: [],
+    categories,
     total: merged.length,
-    ...(requestedUserId
+    ...(session
       ? {
           userBatches: userBatches.map(formatBatchForClient),
           enrolledIds: userEnrolledIds
@@ -1005,7 +1111,7 @@ app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) =
   });
 });
 
-// API: Add or update batches and persist directly into public/batches.json
+// API: Add or update batches into public/batches.json
 app.post('/api/batches', (req: Request, res: Response) => {
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
   const rawList: Array<Record<string, unknown>> = Array.isArray(body.batches)
@@ -1021,15 +1127,23 @@ app.post('/api/batches', (req: Request, res: Response) => {
 
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
-    const rawTitle = String(item.title ?? item.name ?? '').trim();
+    const rawTitle = String(item.title ?? item.name ?? item.course_name ?? '').trim();
     if (!rawTitle) continue;
     const rawId = String(item.id ?? item._id ?? item.courseId ?? item.course_id ?? '').trim();
-    const id = rawId || crypto.randomBytes(12).toString('hex');
-    const oldId = item.oldId ? String(item.oldId).trim() : undefined;
-    const thumbnail = String(item.thumbnail ?? item.image ?? item.banner ?? '').trim();
+    const id = rawId || crypto.randomBytes(8).toString('hex');
+    const thumbnail = String(item.thumbnail ?? item.thumbnailUrl ?? item.image ?? '').trim();
     const category = item.category ? String(item.category).trim() : undefined;
     const tag = item.tag ? String(item.tag).trim() : undefined;
-    incoming.push({ id, oldId, title: rawTitle, thumbnail, category, tag });
+    incoming.push({
+      id,
+      oldId: item.oldId ? String(item.oldId).trim() : undefined,
+      slug: item.slug ? String(item.slug).trim() : undefined,
+      title: rawTitle,
+      thumbnail,
+      category,
+      tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+      tag
+    });
   }
 
   if (incoming.length === 0) {
@@ -1054,248 +1168,575 @@ app.post('/api/batches', (req: Request, res: Response) => {
   });
 });
 
-app.route('/api/batches/:id').put((req: Request, res: Response) => {
-  const targetId = String(req.params.id || '').trim();
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const { newList } = readPublicBatchesFile();
-  const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
+app.route('/api/batches/:id')
+  .put((req: Request, res: Response) => {
+    const targetId = String(req.params.id || '').trim();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const { newList } = readPublicBatchesFile();
+    const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
 
-  const nextTitle = String(body.title ?? body.name ?? existing?.title ?? '').trim();
-  if (!targetId || !nextTitle) {
-    return res.status(400).json({ success: false, error: 'Valid batch id and title are required' });
-  }
+    const nextTitle = String(body.title ?? body.name ?? existing?.title ?? '').trim();
+    if (!targetId || !nextTitle) {
+      return res.status(400).json({ success: false, error: 'Valid batch id and title are required' });
+    }
 
-  const updatedBatch: NormalizedBatch = {
-    id: existing ? existing.id : targetId,
-    oldId: body.oldId !== undefined ? String(body.oldId).trim() || undefined : existing?.oldId,
-    title: nextTitle,
-    thumbnail:
-      body.thumbnail !== undefined || body.image !== undefined || body.banner !== undefined
-        ? String(body.thumbnail ?? body.image ?? body.banner ?? '').trim()
-        : existing?.thumbnail || '',
-    category: body.category !== undefined ? String(body.category).trim() || undefined : existing?.category,
-    tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing?.tag
+    const updatedBatch: NormalizedBatch = {
+      ...(existing || { id: targetId, title: nextTitle, thumbnail: '' }),
+      id: existing ? existing.id : targetId,
+      title: nextTitle,
+      thumbnail:
+        body.thumbnail !== undefined || body.image !== undefined
+          ? String(body.thumbnail ?? body.image ?? '').trim()
+          : existing?.thumbnail || '',
+      category: body.category !== undefined ? String(body.category).trim() || undefined : existing?.category,
+      tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing?.tag
+    };
+
+    const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
+    const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
+    return res.json({ success: true, updated: Boolean(existing), batch: saved, total: persisted.length });
+  })
+  .patch((req: Request, res: Response) => {
+    const targetId = String(req.params.id || '').trim();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const { newList } = readPublicBatchesFile();
+    const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Batch not found' });
+    }
+
+    const nextTitle = String(body.title ?? body.name ?? existing.title).trim();
+    if (!nextTitle) {
+      return res.status(400).json({ success: false, error: 'Batch title cannot be empty' });
+    }
+
+    const updatedBatch: NormalizedBatch = {
+      ...existing,
+      title: nextTitle,
+      thumbnail:
+        body.thumbnail !== undefined || body.image !== undefined
+          ? String(body.thumbnail ?? body.image ?? '').trim()
+          : existing.thumbnail,
+      category: body.category !== undefined ? String(body.category).trim() || undefined : existing.category,
+      tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing.tag
+    };
+
+    const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
+    const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
+    return res.json({ success: true, updated: true, batch: saved, total: persisted.length });
+  });
+
+function extractRwaErrorMessage(data: unknown, fallback: string): string {
+  if (!data || typeof data !== 'object') return fallback;
+  const obj = data as {
+    message?: string;
+    msg?: string;
+    error?: string | { message?: string; code?: string };
+  };
+  if (typeof obj.error === 'object' && obj.error?.message) return obj.error.message;
+  if (typeof obj.error === 'string' && obj.error) return obj.error;
+  if (obj.message) return obj.message;
+  if (obj.msg) return obj.msg;
+  return fallback;
+}
+
+async function createLoggedInRwaSession(params: {
+  accessToken: string;
+  refreshToken?: string;
+  accessTokenExpiresAt?: string;
+  deviceId: string;
+  identifier?: string;
+  mobile?: string;
+  email?: string;
+  firstName?: string;
+  userObj?: { id?: string; name?: string; firstName?: string; phone?: string; mobile?: string; email?: string };
+  localEnrolledIds?: Array<string | number>;
+}) {
+  const {
+    accessToken,
+    refreshToken,
+    accessTokenExpiresAt,
+    deviceId,
+    identifier,
+    mobile,
+    email,
+    firstName,
+    userObj,
+    localEnrolledIds = []
+  } = params;
+
+  // Fetch user profile + enrolled course IDs + enrolled courses directly from Rojgar With Ankit
+  const accountData = await fetchRwaUserAccountData(accessToken, deviceId);
+  const resolvedUser = accountData.user || userObj || {};
+
+  const resolvedUserId = String(resolvedUser.id || identifier || mobile || email || '').trim();
+  const resolvedMobile = String(
+    resolvedUser.phone || (resolvedUser as { mobile?: string }).mobile || mobile || ''
+  )
+    .replace(/\D+/g, '')
+    .slice(-10);
+  const resolvedEmail = String(resolvedUser.email || email || '').trim().toLowerCase();
+  const resolvedFirstName = String(
+    resolvedUser.name ||
+      (resolvedUser as { firstName?: string }).firstName ||
+      firstName ||
+      resolvedMobile ||
+      (resolvedEmail ? resolvedEmail.split('@')[0] : '') ||
+      'Student'
+  ).trim();
+
+  const accountKey = getAccountKey(resolvedUserId, resolvedMobile, resolvedEmail);
+  const existingAccount = userStore.accounts[accountKey];
+
+  const syncedBatchIds = accountData.userBatches.map((b) => b.id);
+  const mergedEnrolledIds = mergeUniqueIds(
+    existingAccount?.enrolledIds,
+    accountData.enrolledIds,
+    syncedBatchIds,
+    localEnrolledIds
+  );
+  const mergedSyncedBatches = mergeBatches(existingAccount?.syncedBatches, accountData.userBatches);
+
+  const nowIso = new Date().toISOString();
+  userStore.accounts[accountKey] = {
+    accountKey,
+    userId: resolvedUserId,
+    mobile: resolvedMobile,
+    email: resolvedEmail,
+    firstName: resolvedFirstName,
+    token: accessToken,
+    refreshToken,
+    accessTokenExpiresAt,
+    deviceId,
+    enrolledIds: mergedEnrolledIds,
+    syncedBatches: mergedSyncedBatches,
+    updatedAt: nowIso
   };
 
-  const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
-  const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
-  return res.json({ success: true, updated: Boolean(existing), batch: saved, total: persisted.length });
-}).patch((req: Request, res: Response) => {
-  const targetId = String(req.params.id || '').trim();
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const { newList } = readPublicBatchesFile();
-  const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
-
-  if (!existing) {
-    return res.status(404).json({ success: false, error: 'Batch not found' });
-  }
-
-  const nextTitle = String(body.title ?? body.name ?? existing.title).trim();
-  if (!nextTitle) {
-    return res.status(400).json({ success: false, error: 'Batch title cannot be empty' });
-  }
-
-  const updatedBatch: NormalizedBatch = {
-    id: existing.id,
-    oldId: body.oldId !== undefined ? String(body.oldId).trim() || undefined : existing.oldId,
-    title: nextTitle,
-    thumbnail:
-      body.thumbnail !== undefined || body.image !== undefined || body.banner !== undefined
-        ? String(body.thumbnail ?? body.image ?? body.banner ?? '').trim()
-        : existing.thumbnail,
-    category: body.category !== undefined ? String(body.category).trim() || undefined : existing.category,
-    tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing.tag
+  const sessionId = crypto.randomUUID();
+  const session: SessionRecord = {
+    sessionId,
+    accountKey,
+    userId: resolvedUserId,
+    mobile: resolvedMobile,
+    email: resolvedEmail,
+    firstName: resolvedFirstName,
+    token: accessToken,
+    refreshToken,
+    accessTokenExpiresAt,
+    deviceId,
+    createdAt: nowIso
   };
+  userStore.sessions[sessionId] = session;
+  saveUserStore();
 
-  const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
-  const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
-  return res.json({ success: true, updated: true, batch: saved, total: persisted.length });
-});
-
-// API: Send OTP via Vidyagram auth.php
-app.all('/api/auth/send_otp', async (req: Request, res: Response) => {
-  const mobile = String(req.query.mobile || req.body?.mobile || '').replace(/\D+/g, '').trim();
-  if (!mobile || mobile.length < 10) {
-    return res.status(400).json({ success: false, msg: 'Valid mobile number is required' });
-  }
-
+  let fullCatalog: NormalizedBatch[] = [];
   try {
-    const upstream = await fetch(
-      `${UPSTREAM_BASE}/auth.php?action=send_otp&mobile=${encodeURIComponent(mobile)}`,
-      { headers: UPSTREAM_HEADERS }
-    );
-    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
-    return res.status(upstream.ok ? 200 : upstream.status).json(data);
+    const liveCatalog = await fetchRwaCourseCatalog();
+    const toPersist = mergeBatches(liveCatalog.batches, mergedSyncedBatches);
+    fullCatalog = upsertBatchesInPublicFile(toPersist, {
+      replaceWithUpstream: liveCatalog.batches.length > 0,
+      categories: liveCatalog.categories
+    });
+  } catch {
+    const persisted = upsertBatchesInPublicFile(mergedSyncedBatches);
+    fullCatalog = mergeBatches(persisted, mergedSyncedBatches).map(formatBatchForClient);
+  }
+
+  return {
+    session: toClientSession(session, nowIso),
+    enrolledIds: mergedEnrolledIds,
+    syncedBatches: mergedSyncedBatches.map(formatBatchForClient),
+    catalogBatches: fullCatalog
+  };
+}
+
+// API: Send OTP via Rojgar With Ankit (/app/auth/login/otp or /app/auth/otp/send)
+app.all('/api/auth/send_otp', async (req: Request, res: Response) => {
+  const rawIdentifier = String(
+    req.query.mobile || req.query.identifier || req.body?.mobile || req.body?.identifier || ''
+  ).trim();
+  const digits = rawIdentifier.replace(/\D+/g, '');
+  const isPhone = !rawIdentifier.includes('@') && digits.length >= 10;
+  const identifier = isPhone ? digits.slice(-10) : rawIdentifier;
+
+  if (!identifier || (isPhone && identifier.length < 10)) {
+    return res.status(400).json({ success: false, msg: 'Valid 10-digit mobile number or email is required.' });
+  }
+
+  const deviceId = crypto.randomUUID();
+  try {
+    // 1. Try RWA login/otp endpoint for existing accounts
+    let otpRes = await rwaFetchJson<{
+      otpRequestId?: string;
+      expiresInSec?: number;
+      resendAfterSec?: number;
+      maskedPhone?: string;
+      maskedContact?: string;
+      channel?: string;
+      error?: { code?: string; message?: string };
+    }>('/app/auth/login/otp', {
+      method: 'POST',
+      body: { identifier },
+      deviceId
+    });
+
+    let purpose = 'login';
+
+    // 2. If account not found or login/otp rejects, inspect login/start or send phone OTP
+    if (!otpRes.ok) {
+      const startRes = await rwaFetchJson<{
+        next?: string;
+        otp?: {
+          otpRequestId?: string;
+          expiresInSec?: number;
+          resendAfterSec?: number;
+          maskedPhone?: string;
+          channel?: string;
+        };
+      }>('/app/auth/login/start', {
+        method: 'POST',
+        body: { identifier, supports: ['old_password'] },
+        deviceId
+      });
+
+      if (startRes.ok && startRes.data?.next === 'password_expired' && startRes.data.otp?.otpRequestId) {
+        otpRes = { ok: true, status: 200, data: startRes.data.otp };
+        purpose = 'reset_password';
+      } else if (isPhone) {
+        otpRes = await rwaFetchJson('/app/auth/otp/send', {
+          method: 'POST',
+          body: { phone: identifier, purpose: 'login' },
+          deviceId
+        });
+      }
+    }
+
+    if (!otpRes.ok || !otpRes.data?.otpRequestId) {
+      const msg = extractRwaErrorMessage(otpRes.data, 'Could not send OTP via Rojgar With Ankit.');
+      return res.status(otpRes.status || 400).json({ success: false, msg });
+    }
+
+    const otpData = otpRes.data;
+    pendingOtpMap.set(identifier.toLowerCase(), {
+      otpRequestId: otpData.otpRequestId!,
+      purpose,
+      deviceId,
+      maskedPhone: otpData.maskedPhone || otpData.maskedContact,
+      createdAt: Date.now()
+    });
+
+    return res.json({
+      success: true,
+      state: 200,
+      otpRequestId: otpData.otpRequestId,
+      purpose,
+      maskedPhone: otpData.maskedPhone || otpData.maskedContact,
+      expiresInSec: otpData.expiresInSec ?? 300,
+      resendAfterSec: otpData.resendAfterSec ?? 30,
+      msg: `OTP sent to ${otpData.maskedPhone || otpData.maskedContact || identifier}.`
+    });
   } catch (err: unknown) {
     const error = err as Error;
-    return res.status(502).json({ success: false, msg: error.message || 'Failed to send OTP' });
+    return res.status(502).json({ success: false, msg: error.message || 'Failed to send OTP.' });
   }
 });
 
-// API: Verify Login via Vidyagram auth.php & persist/sync user batches
+// API: Verify OTP & Login via Rojgar With Ankit (/app/auth/otp/verify)
 app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
-  const mobile = String(req.query.mobile || req.body?.mobile || '').replace(/\D+/g, '').trim();
+  const rawIdentifier = String(
+    req.query.mobile || req.query.identifier || req.body?.mobile || req.body?.identifier || ''
+  ).trim();
+  const digits = rawIdentifier.replace(/\D+/g, '');
+  const identifier = !rawIdentifier.includes('@') && digits.length >= 10 ? digits.slice(-10) : rawIdentifier;
   const otp = String(req.query.otp || req.body?.otp || '').trim();
+  const bodyOtpRequestId = String(req.body?.otpRequestId || req.query.otpRequestId || '').trim();
+  const newPassword = String(req.body?.newPassword || '').trim();
   const localEnrolledIds = Array.isArray(req.body?.localEnrolledIds)
     ? (req.body.localEnrolledIds as Array<string | number>)
     : [];
 
-  if (!mobile || !otp) {
-    return res.status(400).json({ success: false, msg: 'Mobile number and OTP are required' });
+  if (!identifier || !otp) {
+    return res.status(400).json({ success: false, msg: 'Mobile number / email and OTP are required.' });
+  }
+
+  const pending = pendingOtpMap.get(identifier.toLowerCase());
+  const otpRequestId = bodyOtpRequestId || pending?.otpRequestId || '';
+  const deviceId = pending?.deviceId || crypto.randomUUID();
+
+  if (!otpRequestId) {
+    return res.status(400).json({ success: false, msg: 'Please click Send OTP first to request an OTP code.' });
   }
 
   try {
-    const url = `${UPSTREAM_BASE}/auth.php?action=verify_login&mobile=${encodeURIComponent(mobile)}&otp=${encodeURIComponent(otp)}&logged_in_via=web`;
-    const upstream = await fetch(url, { headers: UPSTREAM_HEADERS });
-    const payload = (await upstream.json().catch(() => ({}))) as {
-      token?: string;
-      user_id?: string;
-      error?: string;
-      login_response?: {
-        data?: {
-          state?: number;
-          msg?: string;
-          data?: {
-            token?: string;
-            user_id?: string;
-            first_name?: string;
-          } | null;
-        };
+    const verifyRes = await rwaFetchJson<{
+      purpose?: string;
+      resetToken?: string;
+      registrationToken?: string;
+      session?: {
+        accessToken?: string;
+        refreshToken?: string;
+        accessTokenExpiresAt?: string;
+        user?: { id?: string; name?: string; phone?: string; email?: string };
       };
-      my_courses_response?: {
-        data?: unknown;
-      };
-    };
-
-    const loginInner = payload?.login_response?.data?.data || {};
-    const token = String(loginInner.token || payload.token || '').trim();
-    const userId = String(loginInner.user_id || payload.user_id || '').trim();
-    const firstName = String(loginInner.first_name || '').trim();
-
-    if (!upstream.ok || (!token && !userId)) {
-      const msg =
-        payload?.login_response?.data?.msg ||
-        payload?.error ||
-        'OTP verification failed';
-      return res.status(upstream.ok ? 401 : upstream.status).json({ success: false, msg, raw: payload });
-    }
-
-    const oldMap = await getOldToNewCourseMap();
-    const reverseOldMap = new Map<string, string>();
-    for (const [oldId, newId] of oldMap.entries()) {
-      if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
-    }
-
-    // Ensure full catalog remains intact with any synced user batches merged in & persisted to public/batches.json
-    let publicCatalog: NormalizedBatch[] = [];
-    try {
-      publicCatalog = await fetchAllUpstreamBatches();
-    } catch {
-      publicCatalog = readPublicBatchesFile().newList.map(formatBatchForClient);
-    }
-    const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
-
-    // Extract courses from my_courses_response + genuinely user-scoped batches from batches.php
-    const myCoursesNormalized = normalizeRawCourseItems(payload?.my_courses_response, reverseOldMap);
-    const liveUserBatches = await fetchUserSpecificBatches(userId, token);
-    const isFilteredLiveList =
-      liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
-    const discoveredFromBatchesPhp = isFilteredLiveList
-      ? liveUserBatches
-      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-    const newlySyncedBatches = mergeBatches(myCoursesNormalized, discoveredFromBatchesPhp);
-
-    const accountKey = getAccountKey(userId, mobile);
-    const existingAccount = userStore.accounts[accountKey];
-
-    const syncedBatchIds = newlySyncedBatches.map((b) => b.id);
-    const mergedEnrolledIds = mergeUniqueIds(
-      existingAccount?.enrolledIds,
-      syncedBatchIds,
-      localEnrolledIds
-    );
-    const mergedSyncedBatches = mergeBatches(existingAccount?.syncedBatches, newlySyncedBatches);
-
-    const nowIso = new Date().toISOString();
-    userStore.accounts[accountKey] = {
-      accountKey,
-      userId,
-      mobile,
-      firstName: firstName || existingAccount?.firstName || '',
-      token: token || existingAccount?.token || '',
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches,
-      updatedAt: nowIso
-    };
-
-    const sessionId = crypto.randomUUID();
-    const session: SessionRecord = {
-      sessionId,
-      accountKey,
-      userId,
-      mobile,
-      firstName: userStore.accounts[accountKey].firstName,
-      token: userStore.accounts[accountKey].token,
-      createdAt: nowIso
-    };
-    userStore.sessions[sessionId] = session;
-    saveUserStore();
-
-    const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
-    const persistedCatalog = toPersist.length > 0
-      ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
-      : readPublicBatchesFile().newList.map(formatBatchForClient);
-    const fullCatalog = mergeBatches(persistedCatalog, mergedSyncedBatches).map(formatBatchForClient);
-
-    return res.json({
-      success: true,
-      session: {
-        sessionId: session.sessionId,
-        userId: session.userId,
-        mobile: session.mobile,
-        firstName: session.firstName,
-        token: session.token,
-        syncedAt: nowIso
-      },
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches,
-      catalogBatches: fullCatalog
+      accessToken?: string;
+      refreshToken?: string;
+      accessTokenExpiresAt?: string;
+      user?: { id?: string; name?: string; phone?: string; email?: string };
+    }>('/app/auth/otp/verify', {
+      method: 'POST',
+      body: { otpRequestId, code: otp },
+      deviceId
     });
+
+    if (!verifyRes.ok || !verifyRes.data) {
+      const msg = extractRwaErrorMessage(verifyRes.data, 'Invalid OTP or verification failed.');
+      return res.status(verifyRes.status || 401).json({ success: false, msg });
+    }
+
+    let authSession = verifyRes.data.session || verifyRes.data;
+
+    // Handle RWA password_expired OTP verification -> password/reset flow
+    if (!authSession.accessToken && verifyRes.data.resetToken) {
+      if (!newPassword) {
+        return res.status(200).json({
+          success: false,
+          needsPasswordReset: true,
+          resetToken: verifyRes.data.resetToken,
+          msg: 'OTP verified. Enter a new password to complete your Rojgar With Ankit account login.'
+        });
+      }
+      const resetRes = await rwaFetchJson<{
+        session?: typeof authSession;
+        accessToken?: string;
+        refreshToken?: string;
+        accessTokenExpiresAt?: string;
+        user?: typeof authSession.user;
+      }>('/app/auth/password/reset', {
+        method: 'POST',
+        body: { resetToken: verifyRes.data.resetToken, newPassword },
+        deviceId
+      });
+      if (!resetRes.ok || !resetRes.data) {
+        const msg = extractRwaErrorMessage(resetRes.data, 'Could not complete password reset.');
+        return res.status(resetRes.status || 400).json({ success: false, msg });
+      }
+      authSession = resetRes.data.session || resetRes.data;
+    }
+
+    if (!authSession.accessToken) {
+      return res.status(401).json({
+        success: false,
+        msg: 'OTP verified, but no active Rojgar With Ankit account session was returned. Please register on rojgarwithankit.co.in first.'
+      });
+    }
+
+    pendingOtpMap.delete(identifier.toLowerCase());
+
+    const result = await createLoggedInRwaSession({
+      accessToken: authSession.accessToken,
+      refreshToken: authSession.refreshToken,
+      accessTokenExpiresAt: authSession.accessTokenExpiresAt,
+      deviceId,
+      identifier,
+      mobile: !identifier.includes('@') ? identifier : undefined,
+      email: identifier.includes('@') ? identifier : undefined,
+      userObj: authSession.user,
+      localEnrolledIds
+    });
+
+    return res.json({ success: true, ...result });
   } catch (err: unknown) {
     const error = err as Error;
-    return res.status(502).json({ success: false, msg: error.message || 'Login verification failed' });
+    return res.status(502).json({ success: false, msg: error.message || 'OTP login verification failed.' });
   }
 });
 
-// API: Restore current session & synced user batches
+// API: Password Reset completion after OTP verification (for password_expired accounts)
+app.post('/api/auth/complete_password_reset', async (req: Request, res: Response) => {
+  const resetToken = String(req.body?.resetToken || '').trim();
+  const newPassword = String(req.body?.newPassword || '').trim();
+  const identifier = String(req.body?.identifier || req.body?.mobile || '').trim();
+  const localEnrolledIds = Array.isArray(req.body?.localEnrolledIds)
+    ? (req.body.localEnrolledIds as Array<string | number>)
+    : [];
+
+  if (!resetToken || !newPassword) {
+    return res.status(400).json({ success: false, msg: 'Reset token and new password are required.' });
+  }
+
+  const deviceId = crypto.randomUUID();
+  try {
+    const resetRes = await rwaFetchJson<{
+      accessToken?: string;
+      refreshToken?: string;
+      accessTokenExpiresAt?: string;
+      user?: { id?: string; name?: string; phone?: string; email?: string };
+      session?: {
+        accessToken?: string;
+        refreshToken?: string;
+        accessTokenExpiresAt?: string;
+        user?: { id?: string; name?: string; phone?: string; email?: string };
+      };
+    }>('/app/auth/password/reset', {
+      method: 'POST',
+      body: { resetToken, newPassword },
+      deviceId
+    });
+
+    const authSession = resetRes.data?.session || resetRes.data;
+    if (!resetRes.ok || !authSession?.accessToken) {
+      return res.status(resetRes.status || 400).json({
+        success: false,
+        msg: extractRwaErrorMessage(resetRes.data, 'Failed to update password.')
+      });
+    }
+
+    const result = await createLoggedInRwaSession({
+      accessToken: authSession.accessToken,
+      refreshToken: authSession.refreshToken,
+      accessTokenExpiresAt: authSession.accessTokenExpiresAt,
+      deviceId,
+      identifier,
+      userObj: authSession.user,
+      localEnrolledIds
+    });
+    return res.json({ success: true, ...result });
+  } catch (err: unknown) {
+    const error = err as Error;
+    return res.status(502).json({ success: false, msg: error.message || 'Password reset failed.' });
+  }
+});
+
+// API: Rojgar With Ankit Password Login (/app/auth/login/start -> password | old-password)
+app.post('/api/auth/password_login', async (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const rawLoginId = String(body.loginId || body.userId || body.email || body.mobile || '').trim();
+  const rawPassword = String(body.password || '').trim();
+  const localEnrolledIds = Array.isArray(body.localEnrolledIds)
+    ? (body.localEnrolledIds as Array<string | number>)
+    : [];
+
+  if (!rawLoginId || !rawPassword) {
+    return res.status(400).json({ success: false, msg: 'Mobile / Email and Password are required.' });
+  }
+
+  const digits = rawLoginId.replace(/\D+/g, '');
+  const looksLikePhone = !rawLoginId.includes('@') && /^\+?[\d\s-]{10,}$/.test(rawLoginId) && digits.length >= 10;
+  const identifier = looksLikePhone ? digits.slice(-10) : rawLoginId;
+  const deviceId = crypto.randomUUID();
+
+  try {
+    // 1. Check login flow via RWA /app/auth/login/start
+    const startRes = await rwaFetchJson<{
+      next?: string;
+      otp?: {
+        otpRequestId?: string;
+        expiresInSec?: number;
+        resendAfterSec?: number;
+        maskedPhone?: string;
+      };
+    }>('/app/auth/login/start', {
+      method: 'POST',
+      body: { identifier, supports: ['old_password'] },
+      deviceId
+    });
+
+    if (!startRes.ok) {
+      const msg = extractRwaErrorMessage(startRes.data, 'Rojgar With Ankit account not found.');
+      return res.status(startRes.status || 401).json({ success: false, msg });
+    }
+
+    const nextStep = startRes.data?.next;
+    if (nextStep === 'password_expired') {
+      if (startRes.data?.otp?.otpRequestId) {
+        pendingOtpMap.set(identifier.toLowerCase(), {
+          otpRequestId: startRes.data.otp.otpRequestId,
+          purpose: 'reset_password',
+          deviceId,
+          maskedPhone: startRes.data.otp.maskedPhone,
+          createdAt: Date.now()
+        });
+      }
+      return res.status(403).json({
+        success: false,
+        next: 'password_expired',
+        otpRequestId: startRes.data?.otp?.otpRequestId,
+        maskedPhone: startRes.data?.otp?.maskedPhone,
+        msg: 'Your Rojgar With Ankit password expired. Verify the OTP sent to your mobile via OTP Login.'
+      });
+    }
+
+    const authEndpoint = nextStep === 'old_password' ? '/app/auth/login/old-password' : '/app/auth/login/password';
+    const loginRes = await rwaFetchJson<{
+      accessToken?: string;
+      refreshToken?: string;
+      accessTokenExpiresAt?: string;
+      user?: { id?: string; name?: string; phone?: string; email?: string };
+      session?: {
+        accessToken?: string;
+        refreshToken?: string;
+        accessTokenExpiresAt?: string;
+        user?: { id?: string; name?: string; phone?: string; email?: string };
+      };
+    }>(authEndpoint, {
+      method: 'POST',
+      body: { identifier, password: rawPassword },
+      deviceId
+    });
+
+    const authSession = loginRes.data?.session || loginRes.data;
+    if (!loginRes.ok || !authSession?.accessToken) {
+      const msg = extractRwaErrorMessage(loginRes.data, 'Invalid Rojgar With Ankit credentials.');
+      return res.status(loginRes.status || 401).json({ success: false, msg });
+    }
+
+    const result = await createLoggedInRwaSession({
+      accessToken: authSession.accessToken,
+      refreshToken: authSession.refreshToken,
+      accessTokenExpiresAt: authSession.accessTokenExpiresAt,
+      deviceId,
+      identifier,
+      mobile: looksLikePhone ? identifier : undefined,
+      email: identifier.includes('@') ? identifier : undefined,
+      userObj: authSession.user,
+      localEnrolledIds
+    });
+
+    return res.json({ success: true, ...result });
+  } catch (err: unknown) {
+    const error = err as Error;
+    return res.status(502).json({ success: false, msg: error.message || 'Rojgar With Ankit login failed.' });
+  }
+});
+
+// API: Restore current session & sync RWA user batches
 app.get('/api/auth/session', async (req: Request, res: Response) => {
-  const session = resolveSessionFromReq(req);
-  if (!session) {
+  const rawSession = resolveSessionFromReq(req);
+  if (!rawSession) {
     return res.status(401).json({ success: false, authenticated: false });
   }
 
+  const session = await ensureFreshSessionToken(rawSession);
   const account = userStore.accounts[session.accountKey];
-  const publicCatalog = readPublicBatchesFile().newList;
-  const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
 
-  const liveUserBatches = await fetchUserSpecificBatches(session.userId, session.token || account?.token);
-  const isFilteredLiveList =
-    liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
-  const discoveredAccountBatches = isFilteredLiveList
-    ? liveUserBatches
-    : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
+  let liveBatches: NormalizedBatch[] = [];
+  let liveIds: string[] = [];
+  if (session.token) {
+    const liveData = await fetchRwaUserAccountData(session.token, session.deviceId);
+    liveBatches = liveData.userBatches;
+    liveIds = liveData.enrolledIds;
+  }
 
-  const mergedSyncedBatches = mergeBatches(account?.syncedBatches, discoveredAccountBatches);
-  const mergedEnrolledIds = mergeUniqueIds(
-    account?.enrolledIds,
-    discoveredAccountBatches.map((b) => b.id)
-  );
+  const mergedSyncedBatches = mergeBatches(account?.syncedBatches, liveBatches);
+  const mergedEnrolledIds = mergeUniqueIds(account?.enrolledIds, liveIds);
 
   if (mergedSyncedBatches.length > 0) {
     upsertBatchesInPublicFile(mergedSyncedBatches);
   }
 
-  if (account && discoveredAccountBatches.length > 0) {
+  if (account && (liveBatches.length > 0 || liveIds.length > 0)) {
     account.enrolledIds = mergedEnrolledIds;
     account.syncedBatches = mergedSyncedBatches;
     account.updatedAt = new Date().toISOString();
@@ -1305,190 +1746,41 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   return res.json({
     success: true,
     authenticated: true,
-    session: {
-      sessionId: session.sessionId,
-      userId: session.userId,
-      mobile: session.mobile,
-      email: session.email || account?.email || '',
-      firstName: session.firstName,
-      token: session.token,
-      syncedAt: account?.updatedAt || session.createdAt
-    },
+    session: toClientSession(session, account?.updatedAt || session.createdAt),
     enrolledIds: mergedEnrolledIds,
     syncedBatches: mergedSyncedBatches.map(formatBatchForClient)
   });
 });
 
-// API: Logout (ends session token ONLY; preserves persisted user account batches & public catalog)
-app.post('/api/auth/logout', (req: Request, res: Response) => {
+// API: Logout (ends session token ONLY; preserves catalog & saved batches)
+app.post('/api/auth/logout', async (req: Request, res: Response) => {
   const session = resolveSessionFromReq(req);
   if (session) {
+    if (session.token) {
+      rwaFetchJson('/app/auth/logout', {
+        method: 'POST',
+        token: session.token,
+        deviceId: session.deviceId
+      }).catch(() => {});
+    }
     delete userStore.sessions[session.sessionId];
     saveUserStore();
   }
   return res.json({ success: true });
 });
 
-// API: Email / ID & Password login with immediate full batch fetch & public/batches.json persistence
-app.post('/api/auth/password_login', async (req: Request, res: Response) => {
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const rawLoginId = String(body.loginId || body.userId || body.email || body.mobile || '').trim();
-  const rawPassword = String(body.password || '').trim();
-  if (!rawLoginId || !rawPassword) {
-    return res.status(400).json({ success: false, msg: 'User ID (or Mobile/Email) and Password are required.' });
+// API: Sync enrolled/saved batches for authenticated session
+app.all('/api/user/sync', async (req: Request, res: Response) => {
+  const rawSession = resolveSessionFromReq(req);
+  if (!rawSession) {
+    return res.status(401).json({ success: false, msg: 'Active authenticated session is required.' });
   }
 
-  const looksLikePhone = /^\+?[\d\s-]{10,}$/.test(rawLoginId);
-  const effectiveMobile = String(body.mobile || (looksLikePhone ? rawLoginId.replace(/\D+/g, '') : '')).trim();
-  const effectiveEmail = String(
-    body.email || (rawLoginId.includes('@') ? rawLoginId.toLowerCase() : '')
-  ).trim();
-  const effectiveUserId = String(
-    body.userId || (looksLikePhone ? effectiveMobile : effectiveEmail || rawLoginId)
-  ).trim();
-  const derivedName = String(
-    body.firstName ||
-      (looksLikePhone
-        ? ''
-        : effectiveEmail
-        ? effectiveEmail.split('@')[0]
-        : effectiveUserId)
-  ).trim();
-
-  const localEnrolledIds = Array.isArray(body.localEnrolledIds)
-    ? (body.localEnrolledIds as Array<string | number>)
-    : [];
-  const localBatches = normalizeRawCourseItems(body.localBatches);
-
-  try {
-    const existingMatched = findAccountRecord({
-      accountKey: getAccountKey(effectiveUserId, effectiveMobile, effectiveEmail),
-      userId: effectiveUserId,
-      mobile: effectiveMobile,
-      email: effectiveEmail
-    });
-    const accountKey =
-      existingMatched?.accountKey || getAccountKey(effectiveUserId, effectiveMobile, effectiveEmail);
-
-    let publicCatalog: NormalizedBatch[] = [];
-    try {
-      publicCatalog = await fetchAllUpstreamBatches();
-    } catch {
-      publicCatalog = readPublicBatchesFile().newList.map(formatBatchForClient);
-    }
-
-    const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
-    const liveUserBatches = await fetchUserSpecificBatches(
-      effectiveUserId,
-      existingMatched?.token || undefined
-    );
-    const isFilteredUserList =
-      liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
-    const discoveredAccountBatches = isFilteredUserList
-      ? liveUserBatches
-      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-
-    const mergedEnrolledIds = mergeUniqueIds(
-      existingMatched?.enrolledIds,
-      discoveredAccountBatches.map((b) => b.id),
-      localEnrolledIds
-    );
-    const mergedSyncedBatches = mergeBatches(
-      existingMatched?.syncedBatches,
-      discoveredAccountBatches,
-      localBatches
-    );
-
-    const nowIso = new Date().toISOString();
-    const updatedAccount: UserAccountRecord = {
-      accountKey,
-      userId: existingMatched?.userId || effectiveUserId,
-      mobile: existingMatched?.mobile || effectiveMobile,
-      email: effectiveEmail || existingMatched?.email || '',
-      firstName: derivedName || existingMatched?.firstName || '',
-      token: existingMatched?.token || '',
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches,
-      updatedAt: nowIso
-    };
-    userStore.accounts[accountKey] = updatedAccount;
-
-    const sessionId = crypto.randomUUID();
-    const session: SessionRecord = {
-      sessionId,
-      accountKey,
-      userId: updatedAccount.userId,
-      mobile: updatedAccount.mobile,
-      email: updatedAccount.email,
-      firstName: updatedAccount.firstName,
-      token: updatedAccount.token,
-      createdAt: nowIso
-    };
-    userStore.sessions[sessionId] = session;
-    saveUserStore();
-
-    const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
-    const persistedCatalog =
-      toPersist.length > 0
-        ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
-        : readPublicBatchesFile().newList.map(formatBatchForClient);
-    const fullCatalog = mergeBatches(persistedCatalog, mergedSyncedBatches).map(formatBatchForClient);
-
-    return res.json({
-      success: true,
-      session: {
-        sessionId: session.sessionId,
-        userId: session.userId,
-        mobile: session.mobile,
-        email: session.email,
-        firstName: session.firstName,
-        token: session.token,
-        syncedAt: nowIso
-      },
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches.map(formatBatchForClient),
-      catalogBatches: fullCatalog
-    });
-  } catch (err: unknown) {
-    const error = err as Error;
-    return res.status(500).json({ success: false, msg: error.message || 'Password login failed' });
+  const session = await ensureFreshSessionToken(rawSession);
+  const account = userStore.accounts[session.accountKey];
+  if (!account) {
+    return res.status(401).json({ success: false, msg: 'Account session not found.' });
   }
-});
-
-// API: Sync enrolled/saved batches for logged-in user across reloads & login cycles
-app.all('/api/user/sync', (req: Request, res: Response) => {
-  const session = resolveSessionFromReq(req);
-  const rawUserId = String(session?.userId || req.query.user_id || req.body?.userId || '').trim();
-  const rawMobile = String(session?.mobile || req.query.mobile || req.body?.mobile || '').trim();
-  const rawEmail = String(
-    session?.email || req.query.email || req.body?.email || (rawUserId.includes('@') ? rawUserId : '')
-  )
-    .trim()
-    .toLowerCase();
-  const matched = findAccountRecord({
-    accountKey: session?.accountKey || getAccountKey(rawUserId, rawMobile, rawEmail),
-    userId: rawUserId,
-    mobile: rawMobile,
-    email: rawEmail
-  });
-  const accountKey = matched?.accountKey || session?.accountKey || getAccountKey(rawUserId, rawMobile, rawEmail);
-
-  if (!accountKey) {
-    return res.status(401).json({ success: false, msg: 'Active session or account identifier required' });
-  }
-
-  const rawFirstName = String(req.body?.firstName || session?.firstName || '').trim();
-  const existing: UserAccountRecord = matched || {
-    accountKey,
-    userId: rawUserId,
-    mobile: rawMobile,
-    email: rawEmail,
-    firstName: rawFirstName,
-    token: session?.token || '',
-    enrolledIds: [],
-    syncedBatches: [],
-    updatedAt: new Date().toISOString()
-  };
 
   if (req.method === 'POST') {
     const incomingEnrolled = Array.isArray(req.body?.enrolledIds)
@@ -1497,18 +1789,11 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
     const replaceEnrolled = Boolean(req.body?.replaceEnrolled);
     const incomingBatches = normalizeRawCourseItems(req.body?.batches);
 
-    if (rawFirstName && !existing.firstName) {
-      existing.firstName = rawFirstName;
-    }
-    if (rawEmail && !existing.email) {
-      existing.email = rawEmail;
-    }
-    existing.enrolledIds = replaceEnrolled
+    account.enrolledIds = replaceEnrolled
       ? mergeUniqueIds(incomingEnrolled)
-      : mergeUniqueIds(existing.enrolledIds, incomingEnrolled);
-    existing.syncedBatches = mergeBatches(existing.syncedBatches, incomingBatches);
-    existing.updatedAt = new Date().toISOString();
-    userStore.accounts[accountKey] = existing;
+      : mergeUniqueIds(account.enrolledIds, incomingEnrolled);
+    account.syncedBatches = mergeBatches(account.syncedBatches, incomingBatches);
+    account.updatedAt = new Date().toISOString();
     saveUserStore();
 
     if (incomingBatches.length > 0) {
@@ -1516,446 +1801,381 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
     }
   }
 
+  if (session.token) {
+    const liveData = await fetchRwaUserAccountData(session.token, session.deviceId);
+    if (liveData.userBatches.length > 0 || liveData.enrolledIds.length > 0) {
+      account.enrolledIds = mergeUniqueIds(account.enrolledIds, liveData.enrolledIds);
+      account.syncedBatches = mergeBatches(account.syncedBatches, liveData.userBatches);
+      account.updatedAt = new Date().toISOString();
+      saveUserStore();
+      if (liveData.userBatches.length > 0) {
+        upsertBatchesInPublicFile(liveData.userBatches);
+      }
+    }
+  }
+
   return res.json({
     success: true,
-    enrolledIds: existing.enrolledIds,
-    syncedBatches: existing.syncedBatches.map(formatBatchForClient),
-    updatedAt: existing.updatedAt
+    enrolledIds: account.enrolledIds,
+    syncedBatches: account.syncedBatches.map(formatBatchForClient),
+    updatedAt: account.updatedAt
   });
 });
 
-// API: Folder contents (Folders, Lectures/Videos, Attached PDFs, Standalone PDFs)
+interface RwaSubjectItem {
+  id?: string | number;
+  title?: string;
+  lessonCount?: number;
+  thumbnailUrl?: string;
+}
+
+interface RwaChapterItem {
+  id?: string | number;
+  title?: string;
+  lessonCount?: number;
+}
+
+interface RwaLessonItem {
+  id?: string | number;
+  title?: string;
+  status?: string;
+  kind?: string;
+  hasVideo?: boolean;
+  pdfCount?: number;
+  locked?: boolean;
+  durationSeconds?: number;
+  thumbnailUrl?: string;
+  addedAt?: string;
+  scheduledAt?: string;
+  video?: { provider?: string; youtubeId?: string; url?: string };
+  pdfs?: Array<string | { title?: string; url?: string }>;
+}
+
+function mapRwaLessonToContentItem(
+  lesson: RwaLessonItem,
+  courseId: string,
+  parentId: string
+): Record<string, unknown> {
+  const lessonId = String(lesson.id ?? '').trim();
+  const title = String(lesson.title || 'Untitled Lecture').trim();
+  const rawPdfs = Array.isArray(lesson.pdfs) ? lesson.pdfs : [];
+  const attachedPdfs = rawPdfs
+    .map((p, idx) => {
+      if (typeof p === 'string') {
+        return {
+          id: `${lessonId}_pdf_${idx}`,
+          title: `${title} - Notes${rawPdfs.length > 1 ? ` ${idx + 1}` : ''}`,
+          pdf_link: p
+        };
+      }
+      if (p && typeof p === 'object' && p.url) {
+        return {
+          id: `${lessonId}_pdf_${idx}`,
+          title: String(p.title || `${title} - Notes`),
+          pdf_link: String(p.url)
+        };
+      }
+      return null;
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  const ytId = lesson.video?.provider === 'youtube' ? String(lesson.video.youtubeId || '') : '';
+  const streamUrl = lesson.video?.url ? String(lesson.video.url) : '';
+  if (ytId || streamUrl || attachedPdfs.length > 0) {
+    classMetaCache.set(`${courseId}_${lessonId}`, {
+      title,
+      ytUrl: ytId,
+      streamUrl,
+      pdfs: attachedPdfs,
+      thumbnail: lesson.thumbnailUrl ? formatThumbForClient(lesson.thumbnailUrl) : undefined
+    });
+  }
+
+  const isLive = String(lesson.status || '').toLowerCase() === 'live';
+  const isUpcoming =
+    String(lesson.status || '').toLowerCase() === 'processing' ||
+    String(lesson.status || '').toLowerCase() === 'upcoming';
+
+  return {
+    id: lessonId,
+    course_id: courseId,
+    parent_id: parentId,
+    Title: title,
+    title,
+    material_type: 'VIDEO',
+    type: 'VIDEO',
+    thumbnail: formatThumbForClient(lesson.thumbnailUrl || ''),
+    duration: '',
+    duration_in_secs: String(lesson.durationSeconds || 0),
+    event_date: lesson.addedAt || lesson.scheduledAt || '',
+    pdf_link: attachedPdfs[0]?.pdf_link || '',
+    class_pdfs: attachedPdfs,
+    live_status: isLive ? 1 : isUpcoming ? 2 : 0,
+    files_count: lesson.pdfCount ?? attachedPdfs.length
+  };
+}
+
+// API: Folder contents (Subjects -> Chapters -> Lessons + Demo Classes + Combo Courses)
 app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request, res: Response) => {
-  const rawCourseId = (req.query.course_id as string) || (req.query.id as string);
-  const parentId = (req.query.parent_id as string) || '-1';
-  const rawPathParam = req.query.path as string | undefined;
+  const rawCourseId = String(req.query.course_id || req.query.id || '').trim();
+  const parentId = String(req.query.parent_id || '-1').trim();
 
   if (!rawCourseId) {
     return res.status(400).json({ error: 'course_id is required' });
   }
 
-  let courseId = await resolveCourseId(rawCourseId);
-  let virtualSubCourseId = '';
-  let pathArray: string[] = [];
-
-  if (parentId && parentId.startsWith('__COURSE__:')) {
-    const remainder = parentId.slice('__COURSE__:'.length);
-    const sepIdx = remainder.indexOf('::');
-    if (sepIdx !== -1) {
-      virtualSubCourseId = remainder.slice(0, sepIdx).trim();
-      const rawSubPath = remainder.slice(sepIdx + 2);
-      try {
-        const parsed = JSON.parse(rawSubPath);
-        if (Array.isArray(parsed)) pathArray = parsed.map(String);
-      } catch {
-        if (rawSubPath) pathArray = [rawSubPath];
-      }
-    } else {
-      virtualSubCourseId = remainder.trim();
-    }
-    if (virtualSubCourseId) {
-      courseId = await resolveCourseId(virtualSubCourseId);
-    }
-  } else if (rawPathParam) {
-    try {
-      const parsed = JSON.parse(rawPathParam);
-      if (Array.isArray(parsed)) pathArray = parsed.map(String);
-    } catch {
-      pathArray = [rawPathParam];
-    }
-  } else if (parentId && parentId !== '-1') {
-    if (parentId.trim().startsWith('[')) {
-      try {
-        const parsed = JSON.parse(parentId);
-        if (Array.isArray(parsed)) pathArray = parsed.map(String);
-      } catch {
-        pathArray = [parentId];
-      }
-    } else {
-      pathArray = [parentId];
-    }
-  }
-
-  const effectiveUserId = resolveEffectiveUserId(req);
-  const cacheKey = `folder_${courseId}_${effectiveUserId}_${JSON.stringify(pathArray)}_${virtualSubCourseId ? 'v' : 'n'}`;
+  const rawSession = resolveSessionFromReq(req);
+  const session = rawSession ? await ensureFreshSessionToken(rawSession) : null;
+  const cacheKey = `rwa_folder_${rawCourseId}_${parentId}_${session ? session.userId : 'anon'}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL) {
     return res.json(cached.data);
   }
 
   try {
-    const fetchUpstreamFolder = async (uid: string) => {
-      const query = new URLSearchParams({
-        action: 'folder',
-        courseId,
-        userId: uid
-      });
-      if (pathArray.length > 0) {
-        query.set('path', JSON.stringify(pathArray));
-      }
-      const targetUrl = `${UPSTREAM_BASE}/api.php?${query.toString()}`;
-      return fetch(targetUrl, { headers: UPSTREAM_HEADERS });
-    };
-
-    let upstream = await fetchUpstreamFolder(effectiveUserId);
-    if (!upstream.ok && effectiveUserId !== DEFAULT_USER_ID) {
-      upstream = await fetchUpstreamFolder(DEFAULT_USER_ID);
-    }
-
-    if (!upstream.ok) {
-      if (upstream.status === 404) {
-        return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
-      }
-      throw new Error(`Upstream returned ${upstream.status}`);
-    }
-
-    let json = (await upstream.json()) as {
-      state?: number;
-      msg?: string;
-      data?: {
-        path?: string[];
-        folders?: Array<{
-          name?: string;
-          videos?: number;
-          pdfs?: number;
-          locked?: boolean;
-          position?: number;
-          image?: string;
-        }>;
-        classes?: Array<{
-          _id?: string;
-          classId?: string;
-          courseClassId?: string;
-          course?: string;
-          title?: string;
-          teacherName?: string;
-          duration?: number;
-          image?: string;
-          class_link?: string;
-          link?: string;
-          isYoutubeRedirect?: boolean;
-          streamStatus?: string;
-          hasPlayback?: boolean;
-          startDate?: string;
-          addedAt?: string;
-          classCreatedAt?: string;
-          classPdf?: Array<{
-            id?: string;
-            _id?: string;
-            pdfId?: string;
-            title?: string;
-            fileName?: string;
-            name?: string;
-            asset?: { sizeBytes?: number };
-          }>;
-        }>;
-        pdfs?: Array<{
-          id?: string;
-          _id?: string;
-          pdfId?: string;
-          course?: string;
-          title?: string;
-          fileName?: string;
-          name?: string;
-          teacherName?: string;
-          createdAt?: string;
-          updatedAt?: string;
-          asset?: { sizeBytes?: number };
-        }>;
-      } | null;
-    };
-
-    const isPayloadEmpty = (d?: typeof json.data) =>
-      !d ||
-      ((!Array.isArray(d.folders) || d.folders.length === 0) &&
-        (!Array.isArray(d.classes) || d.classes.length === 0) &&
-        (!Array.isArray(d.pdfs) || d.pdfs.length === 0));
-
-    // If a user-specific userId failed, returned non-200, or yielded empty data, retry cleanly with DEFAULT_USER_ID
-    if (
-      effectiveUserId !== DEFAULT_USER_ID &&
-      ((json.state && json.state !== 200) || isPayloadEmpty(json.data))
-    ) {
-      const fallbackRes = await fetchUpstreamFolder(DEFAULT_USER_ID);
-      if (fallbackRes.ok) {
-        const fallbackJson = (await fallbackRes.json()) as typeof json;
-        if (!fallbackJson.state || fallbackJson.state === 200 || !isPayloadEmpty(fallbackJson.data)) {
-          json = fallbackJson;
-        }
-      }
-    }
-
-    if (json.state && json.state !== 200) {
-      if (json.state === 404 || /empty|not found|no folder/i.test(json.msg || '')) {
-        return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
-      }
-      throw new Error(json.msg || `Upstream state ${json.state}`);
-    }
-
-    const folderData = json.data || {};
-    const currentPath = Array.isArray(folderData.path) ? folderData.path : pathArray;
     const items: unknown[] = [];
+    const isFreeCourse = rawCourseId.startsWith('free_');
+    const numericFreeId = isFreeCourse ? rawCourseId.slice('free_'.length) : rawCourseId;
 
-    // 1. Subfolders
-    const folders = [...(folderData.folders || [])].sort(
-      (a, b) => (a.position ?? 9999) - (b.position ?? 9999)
-    );
-    for (const folder of folders) {
-      if (!folder.name) continue;
-      const nextPath = [...currentPath, folder.name];
-      const nextFolderId = virtualSubCourseId
-        ? `__COURSE__:${virtualSubCourseId}::${JSON.stringify(nextPath)}`
-        : JSON.stringify(nextPath);
-      items.push({
-        id: nextFolderId,
-        course_id: courseId,
-        parent_id: parentId,
-        Title: folder.name,
-        title: folder.name,
-        material_type: 'FOLDER',
-        type: 'FOLDER',
-        thumbnail: wrapImgProxy(folder.image),
-        videos_count: folder.videos ?? 0,
-        files_count: folder.pdfs ?? 0
-      });
-    }
-
-    // Combo / bundle fallback: if root of a combo batch is empty on upstream, expose its constituent batches as subject folders
-    if (
-      !virtualSubCourseId &&
-      pathArray.length === 0 &&
-      isPayloadEmpty(folderData) &&
-      COMBO_SUB_BATCH_MAP[courseId]
-    ) {
-      const { newList } = readPublicBatchesFile();
-      const byId = new Map(newList.map((b) => [String(b.id), b]));
-      for (const subId of COMBO_SUB_BATCH_MAP[courseId]) {
-        const subBatch = byId.get(subId);
-        const subTitle = subBatch?.title || `Subject Batch (${subId.slice(-6).toUpperCase()})`;
+    // 1. Free Course Folder Navigation
+    if (parentId.startsWith('__FCHAP__:')) {
+      const [, fCourseId, fSubId, fChapId] = parentId.split(':');
+      const lesRes = await rwaFetchJson<{ items?: RwaLessonItem[] }>(
+        `/web/courses/free/${encodeURIComponent(fCourseId)}/subjects/${encodeURIComponent(fSubId)}/chapters/${encodeURIComponent(fChapId)}/lessons?offset=0`
+      );
+      for (const lesson of lesRes.data?.items || []) {
+        items.push(mapRwaLessonToContentItem(lesson, `free_${fCourseId}`, parentId));
+      }
+    } else if (parentId.startsWith('__FSUB__:')) {
+      const [, fCourseId, fSubId] = parentId.split(':');
+      const chRes = await rwaFetchJson<{ items?: RwaChapterItem[] }>(
+        `/digital-courses/external-courses/${encodeURIComponent(fCourseId)}/subjects/${encodeURIComponent(fSubId)}/chapters?limit=50`
+      );
+      for (const ch of chRes.data?.items || []) {
+        const chId = String(ch.id ?? '').trim();
+        if (!chId) continue;
         items.push({
-          id: `__COURSE__:${subId}`,
-          course_id: subId,
+          id: `__FCHAP__:${fCourseId}:${fSubId}:${chId}`,
+          course_id: `free_${fCourseId}`,
           parent_id: parentId,
-          Title: subTitle,
-          title: subTitle,
+          Title: ch.title || 'Chapter',
+          title: ch.title || 'Chapter',
           material_type: 'FOLDER',
           type: 'FOLDER',
-          thumbnail: formatThumbForClient(subBatch?.thumbnail || ''),
-          videos_count: 0,
+          videos_count: ch.lessonCount ?? 0,
+          files_count: 0
+        });
+      }
+    } else if (isFreeCourse && parentId === '-1') {
+      const subRes = await rwaFetchJson<{ items?: RwaSubjectItem[] }>(
+        `/digital-courses/external-courses/${encodeURIComponent(numericFreeId)}/subjects?limit=50`
+      );
+      for (const sub of subRes.data?.items || []) {
+        const sid = String(sub.id ?? '').trim();
+        if (!sid) continue;
+        items.push({
+          id: `__FSUB__:${numericFreeId}:${sid}`,
+          course_id: rawCourseId,
+          parent_id: parentId,
+          Title: sub.title || 'Subject',
+          title: sub.title || 'Subject',
+          material_type: 'FOLDER',
+          type: 'FOLDER',
+          thumbnail: formatThumbForClient(sub.thumbnailUrl || ''),
+          videos_count: sub.lessonCount ?? 0,
           files_count: 0
         });
       }
     }
-
-    // 2. Classes / Video Lectures
-    for (const cls of folderData.classes || []) {
-      const videoId = String(cls.classId || cls._id || cls.courseClassId || '').trim();
-      if (!videoId) continue;
-
-      const clsCourseId = String(cls.course || courseId).trim();
-      const ytRaw = String(cls.class_link || cls.link || '').trim();
-      const isYt = Boolean(cls.isYoutubeRedirect) || /youtube\.com|youtu\.be/i.test(ytRaw);
-
-      const attachedPdfs = (Array.isArray(cls.classPdf) ? cls.classPdf : [])
-        .map((p) => {
-          const pdfId = String(p.id || p.pdfId || p._id || '').trim();
-          if (!pdfId) return null;
-          const pdfTitle = String(p.title || p.fileName || p.name || 'Class Notes').trim();
-          const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(clsCourseId)}&class_id=${encodeURIComponent(videoId)}&pdf_id=${encodeURIComponent(pdfId)}`;
-          return {
-            id: pdfId,
-            title: pdfTitle,
-            pdf_link: pdfLink,
-            sizeBytes: p.asset?.sizeBytes || 0
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
-
-      const firstPdfUrl = attachedPdfs[0]?.pdf_link || '';
-      const clsTitle = String(cls.title || 'Untitled Lecture').trim();
-
-      const meta = {
-        title: clsTitle,
-        ytUrl: isYt ? ytRaw : '',
-        pdfUrl: firstPdfUrl
-      };
-      classMetaCache.set(`${clsCourseId}_${videoId}`, meta);
-      classMetaCache.set(`${courseId}_${videoId}`, meta);
-
-      const isUpcoming =
-        cls.streamStatus === 'upcoming' ||
-        (cls.hasPlayback === false && !isYt && !ytRaw);
-
-      items.push({
-        id: videoId,
-        course_id: clsCourseId,
-        parent_id: parentId,
-        Title: clsTitle,
-        title: clsTitle,
-        material_type: 'VIDEO',
-        type: 'VIDEO',
-        thumbnail: wrapImgProxy(cls.image),
-        duration: '',
-        duration_in_secs: String(cls.duration || 0),
-        event_date: cls.startDate || cls.addedAt || cls.classCreatedAt || '',
-        teacherName: cls.teacherName || '',
-        pdf_link: firstPdfUrl,
-        class_pdfs: attachedPdfs,
-        live_status: isUpcoming ? 2 : 0
-      });
+    // 2. Paid Course Chapter -> Lessons
+    else if (parentId.startsWith('__CHAP__:')) {
+      const [, cid, sid, chId] = parentId.split(':');
+      let cursor: string | null = null;
+      for (let p = 0; p < 10; p++) {
+        const q = new URLSearchParams({ limit: '50' });
+        if (cursor) q.set('cursor', cursor);
+        const lesRes = await rwaPaidCourseGet<{ items?: RwaLessonItem[]; nextCursor?: string | null }>(
+          `/${encodeURIComponent(cid)}/subjects/${encodeURIComponent(sid)}/chapters/${encodeURIComponent(chId)}/lessons?${q.toString()}`,
+          session
+        );
+        if (!lesRes.ok || !lesRes.data) break;
+        const list = lesRes.data.items || [];
+        for (const lesson of list) {
+          items.push(mapRwaLessonToContentItem(lesson, cid, parentId));
+        }
+        if (!lesRes.data.nextCursor || list.length === 0) break;
+        cursor = lesRes.data.nextCursor;
+      }
     }
+    // 3. Paid Course Subject -> Chapters
+    else if (parentId.startsWith('__SUB__:')) {
+      const [, cid, sid] = parentId.split(':');
+      let cursor: string | null = null;
+      for (let p = 0; p < 10; p++) {
+        const q = new URLSearchParams({ limit: '50' });
+        if (cursor) q.set('cursor', cursor);
+        const chRes = await rwaPaidCourseGet<{ items?: RwaChapterItem[]; nextCursor?: string | null }>(
+          `/${encodeURIComponent(cid)}/subjects/${encodeURIComponent(sid)}/chapters?${q.toString()}`,
+          session
+        );
+        if (!chRes.ok || !chRes.data) break;
+        const list = chRes.data.items || [];
+        for (const ch of list) {
+          const chId = String(ch.id ?? '').trim();
+          if (!chId) continue;
+          items.push({
+            id: `__CHAP__:${cid}:${sid}:${chId}`,
+            course_id: cid,
+            parent_id: parentId,
+            Title: ch.title || 'Chapter',
+            title: ch.title || 'Chapter',
+            material_type: 'FOLDER',
+            type: 'FOLDER',
+            videos_count: ch.lessonCount ?? 0,
+            files_count: 0
+          });
+        }
+        if (!chRes.data.nextCursor || list.length === 0) break;
+        cursor = chRes.data.nextCursor;
+      }
+    }
+    // 4. Paid Course Demo Classes folder
+    else if (parentId.startsWith('__DEMO__:')) {
+      const cid = parentId.slice('__DEMO__:'.length);
+      const demoRes = await rwaPaidCourseGet<{ items?: RwaLessonItem[] }>(
+        `/${encodeURIComponent(cid)}/demo-lessons`,
+        session
+      );
+      for (const lesson of demoRes.data?.items || []) {
+        items.push(mapRwaLessonToContentItem(lesson, cid, parentId));
+      }
+    }
+    // 5. Paid Course Root (or Combo Sub-Course __COURSE__:<cid>)
+    else {
+      const targetCourseId = parentId.startsWith('__COURSE__:')
+        ? parentId.slice('__COURSE__:'.length).trim()
+        : rawCourseId;
 
-    // 3. Standalone PDFs / Notes
-    for (const pdf of folderData.pdfs || []) {
-      const pdfId = String(pdf.id || pdf.pdfId || pdf._id || '').trim();
-      if (!pdfId) continue;
+      const detailRes = await rwaPaidCourseGet<{ isCombo?: boolean; hasDemo?: boolean }>(
+        `/${encodeURIComponent(targetCourseId)}`,
+        session
+      );
 
-      const pdfCourseId = String(pdf.course || courseId).trim();
-      const pdfTitle = String(pdf.title || pdf.fileName || pdf.name || 'PDF Document').trim();
-      const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(pdfCourseId)}&pdf_id=${encodeURIComponent(pdfId)}`;
+      if (detailRes.data?.isCombo) {
+        const comboRes = await rwaPaidCourseGet<{ items?: RwaPaidCourseRaw[] }>(
+          `/${encodeURIComponent(targetCourseId)}/courses?limit=50`,
+          session
+        );
+        for (const subCourse of comboRes.data?.items || []) {
+          const scid = String(subCourse.id ?? '').trim();
+          if (!scid) continue;
+          items.push({
+            id: `__COURSE__:${scid}`,
+            course_id: scid,
+            parent_id: parentId,
+            Title: subCourse.title || 'Included Course',
+            title: subCourse.title || 'Included Course',
+            material_type: 'FOLDER',
+            type: 'FOLDER',
+            thumbnail: formatThumbForClient(subCourse.thumbnailUrl || ''),
+            videos_count: 0,
+            files_count: 0
+          });
+        }
+      }
 
-      items.push({
-        id: pdfId,
-        course_id: pdfCourseId,
-        parent_id: parentId,
-        Title: pdfTitle,
-        title: pdfTitle,
-        material_type: 'PDF',
-        type: 'PDF',
-        pdf_link: pdfLink,
-        event_date: pdf.createdAt || pdf.updatedAt || '',
-        teacherName: pdf.teacherName || '',
-        sizeBytes: pdf.asset?.sizeBytes || 0
-      });
+      // Fetch Subjects
+      let cursor: string | null = null;
+      for (let p = 0; p < 10; p++) {
+        const q = new URLSearchParams({ limit: '50' });
+        if (cursor) q.set('cursor', cursor);
+        const subRes = await rwaPaidCourseGet<{ items?: RwaSubjectItem[]; nextCursor?: string | null }>(
+          `/${encodeURIComponent(targetCourseId)}/subjects?${q.toString()}`,
+          session
+        );
+        if (!subRes.ok || !subRes.data) break;
+        const list = subRes.data.items || [];
+        for (const sub of list) {
+          const sid = String(sub.id ?? '').trim();
+          if (!sid) continue;
+          items.push({
+            id: `__SUB__:${targetCourseId}:${sid}`,
+            course_id: targetCourseId,
+            parent_id: parentId,
+            Title: sub.title || 'Subject',
+            title: sub.title || 'Subject',
+            material_type: 'FOLDER',
+            type: 'FOLDER',
+            thumbnail: formatThumbForClient(sub.thumbnailUrl || ''),
+            videos_count: sub.lessonCount ?? 0,
+            files_count: 0
+          });
+        }
+        if (!subRes.data.nextCursor || list.length === 0) break;
+        cursor = subRes.data.nextCursor;
+      }
+
+      // Check Demo Classes
+      if (detailRes.data?.hasDemo) {
+        const demoRes = await rwaPaidCourseGet<{ items?: RwaLessonItem[] }>(
+          `/${encodeURIComponent(targetCourseId)}/demo-lessons`,
+          session
+        );
+        const demos = demoRes.data?.items || [];
+        if (demos.length > 0) {
+          if (items.length > 0) {
+            items.unshift({
+              id: `__DEMO__:${targetCourseId}`,
+              course_id: targetCourseId,
+              parent_id: parentId,
+              Title: 'Demo Classes (Free Preview)',
+              title: 'Demo Classes (Free Preview)',
+              material_type: 'FOLDER',
+              type: 'FOLDER',
+              videos_count: demos.length,
+              files_count: 0
+            });
+          } else {
+            for (const lesson of demos) {
+              items.push(mapRwaLessonToContentItem(lesson, targetCourseId, parentId));
+            }
+          }
+        }
+      }
     }
 
     const responsePayload = {
       status: 200,
       message: 'Success',
-      data: items,
-      path: currentPath
+      data: items
     };
-
     cache.set(cacheKey, { time: Date.now(), data: responsePayload });
     return res.json(responsePayload);
   } catch (err: unknown) {
     const error = err as Error;
-    console.error('Error in folder_contents:', error.message);
-    res.status(500).json({ status: 500, message: error.message, data: [] });
+    console.error('Error in RWA folder_contents:', error.message);
+    return res.status(500).json({ status: 500, message: error.message, data: [] });
   }
 });
 
-// API: Course Live / Recent Classes & Tests aggregation
+// API: Course Live Classes, Demo Classes & Test Series aggregation
 app.get('/api/course_extras', async (req: Request, res: Response) => {
-  const rawCourseId = (req.query.course_id as string) || (req.query.id as string);
+  const rawCourseId = String(req.query.course_id || req.query.id || '').trim();
   if (!rawCourseId) {
     return res.status(400).json({ error: 'course_id is required' });
   }
 
-  const courseId = await resolveCourseId(rawCourseId);
-  const effectiveUserId = resolveEffectiveUserId(req);
-  const cacheKey = `extras_${courseId}_${effectiveUserId}`;
+  const rawSession = resolveSessionFromReq(req);
+  const session = rawSession ? await ensureFreshSessionToken(rawSession) : null;
+  const cacheKey = `rwa_extras_${rawCourseId}_${session ? session.userId : 'anon'}`;
   const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < 1000 * 60 * 15) {
+  if (cached && Date.now() - cached.time < CACHE_TTL) {
     return res.json(cached.data);
   }
 
   try {
-    const fetchFolderJson = async (targetCourseId: string, pathArr: string[]) => {
-      const q = new URLSearchParams({
-        action: 'folder',
-        courseId: targetCourseId,
-        userId: effectiveUserId
-      });
-      if (pathArr.length > 0) q.set('path', JSON.stringify(pathArr));
-      let r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
-      if (!r.ok && effectiveUserId !== DEFAULT_USER_ID) {
-        q.set('userId', DEFAULT_USER_ID);
-        r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
-      }
-      if (!r.ok) return null;
-      const parsed = (await r.json()) as {
-        state?: number;
-        data?: {
-          folders?: Array<{ name?: string }>;
-          classes?: Array<Record<string, unknown>>;
-        };
-      };
-      if (
-        effectiveUserId !== DEFAULT_USER_ID &&
-        ((parsed.state && parsed.state !== 200) ||
-          (!parsed.data?.folders?.length && !parsed.data?.classes?.length))
-      ) {
-        q.set('userId', DEFAULT_USER_ID);
-        const fb = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
-        if (fb.ok) return (await fb.json()) as typeof parsed;
-      }
-      return parsed;
-    };
-
-    const root = await fetchFolderJson(courseId, []);
-    const rawClasses: Array<Record<string, unknown>> = [...(root?.data?.classes || [])];
-    let topFolders = (root?.data?.folders || []).slice(0, 12);
-    let subResults: Array<{ targetCourseId: string; name: string; data?: { folders?: Array<{ name?: string }>; classes?: Array<Record<string, unknown>> } } | null> = [];
-
-    if (topFolders.length === 0 && rawClasses.length === 0 && COMBO_SUB_BATCH_MAP[courseId]) {
-      const subRoots = await Promise.all(
-        COMBO_SUB_BATCH_MAP[courseId].slice(0, 6).map(async (subCid) => {
-          const subRoot = await fetchFolderJson(subCid, []);
-          return { subCid, data: subRoot?.data };
-        })
-      );
-      const subTargets: Array<{ targetCourseId: string; name: string }> = [];
-      for (const sr of subRoots) {
-        if (!sr.data) continue;
-        if (Array.isArray(sr.data.classes)) rawClasses.push(...sr.data.classes);
-        for (const f of (sr.data.folders || []).slice(0, 2)) {
-          if (f.name) subTargets.push({ targetCourseId: sr.subCid, name: f.name });
-        }
-      }
-      subResults = await Promise.all(
-        subTargets.slice(0, 10).map(async (t) => {
-          const sub = await fetchFolderJson(t.targetCourseId, [t.name]);
-          return { targetCourseId: t.targetCourseId, name: t.name, data: sub?.data };
-        })
-      );
-    } else {
-      subResults = await Promise.all(
-        topFolders.map(async (f) => {
-          if (!f.name) return null;
-          const sub = await fetchFolderJson(courseId, [f.name]);
-          return { targetCourseId: courseId, name: f.name, data: sub?.data };
-        })
-      );
-    }
-
-    const nestedTargets: Array<{ targetCourseId: string; path: [string, string] }> = [];
-    for (const sub of subResults) {
-      if (!sub?.data) continue;
-      if (Array.isArray(sub.data.classes) && sub.data.classes.length > 0) {
-        rawClasses.push(...sub.data.classes);
-      } else if (Array.isArray(sub.data.folders) && sub.data.folders.length > 0) {
-        for (const nf of sub.data.folders.slice(0, 3)) {
-          if (nf.name) nestedTargets.push({ targetCourseId: sub.targetCourseId, path: [sub.name, nf.name] });
-        }
-      }
-    }
-
-    if (nestedTargets.length > 0) {
-      const nestedResults = await Promise.all(
-        nestedTargets.slice(0, 10).map((t) => fetchFolderJson(t.targetCourseId, t.path))
-      );
-      for (const nr of nestedResults) {
-        if (nr?.data?.classes) {
-          rawClasses.push(...nr.data.classes);
-        }
-      }
-    }
-
-    const seenVideoIds = new Set<string>();
-    const seenTestIds = new Set<string>();
-    const liveItems: Array<Record<string, unknown>> = [];
-    const allVideoItems: Array<Record<string, unknown> & { _sortTs: number }> = [];
+    const live: Array<Record<string, unknown>> = [];
+    const recent: Array<Record<string, unknown>> = [];
     const tests: Array<{
       id: string;
       title: string;
@@ -1966,196 +2186,290 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
       classId?: string;
     }> = [];
 
-    for (const cls of rawClasses) {
-      const videoId = String(cls.classId || cls._id || cls.courseClassId || '').trim();
-      if (!videoId || seenVideoIds.has(videoId)) continue;
-      seenVideoIds.add(videoId);
-
-      const clsCourseId = String(cls.course || courseId).trim();
-      const ytRaw = String(cls.class_link || cls.link || '').trim();
-      const isYt = Boolean(cls.isYoutubeRedirect) || /youtube\.com|youtu\.be/i.test(ytRaw);
-      const clsTitle = String(cls.title || 'Untitled Lecture').trim();
-
-      const rawPdfs = Array.isArray(cls.classPdf) ? (cls.classPdf as Array<Record<string, unknown>>) : [];
-      const attachedPdfs = rawPdfs
-        .map((p) => {
-          const pdfId = String(p.id || p.pdfId || p._id || '').trim();
-          if (!pdfId) return null;
-          const pdfTitle = String(p.title || p.fileName || p.name || 'Class Notes').trim();
-          const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(clsCourseId)}&class_id=${encodeURIComponent(videoId)}&pdf_id=${encodeURIComponent(pdfId)}`;
-          const asset = p.asset as { sizeBytes?: number } | undefined;
-          return { id: pdfId, title: pdfTitle, pdf_link: pdfLink, sizeBytes: asset?.sizeBytes || 0 };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
-
-      const firstPdfUrl = attachedPdfs[0]?.pdf_link || '';
-      classMetaCache.set(`${clsCourseId}_${videoId}`, {
-        title: clsTitle,
-        ytUrl: isYt ? ytRaw : '',
-        pdfUrl: firstPdfUrl
-      });
-
-      const streamStatus = String(cls.streamStatus || '').toLowerCase();
-      const isLiveNow = Boolean(cls.isLive) || streamStatus === 'live';
-      const isUpcoming = streamStatus === 'upcoming' || (cls.hasPlayback === false && !isYt && !ytRaw);
-
-      const dateStr = String(cls.startDate || cls.addedAt || cls.classCreatedAt || '');
-      const sortTs = dateStr ? new Date(dateStr).getTime() || 0 : 0;
-
-      const normalized = {
-        id: videoId,
-        course_id: clsCourseId,
-        Title: clsTitle,
-        title: clsTitle,
-        material_type: 'VIDEO',
-        type: 'VIDEO',
-        thumbnail: wrapImgProxy(String(cls.image || '')),
-        duration: '',
-        duration_in_secs: String(cls.duration || 0),
-        event_date: dateStr,
-        teacherName: String(cls.teacherName || ''),
-        pdf_link: firstPdfUrl,
-        class_pdfs: attachedPdfs,
-        live_status: isLiveNow ? 1 : isUpcoming ? 2 : 0,
-        _sortTs: sortTs
-      };
-
-      if (isLiveNow || isUpcoming) {
-        liveItems.push(normalized);
+    if (rawCourseId.startsWith('free_')) {
+      const numericFreeId = rawCourseId.slice('free_'.length);
+      const liveRes = await rwaFetchJson<{ items?: RwaLessonItem[] }>(
+        `/web/courses/free/${encodeURIComponent(numericFreeId)}/live`
+      );
+      for (const item of liveRes.data?.items || []) {
+        const mapped = mapRwaLessonToContentItem(item, rawCourseId, '-1');
+        if (String(item.status || '').toLowerCase() === 'live') {
+          live.push(mapped);
+        } else {
+          recent.push(mapped);
+        }
       }
-      allVideoItems.push(normalized);
+    } else {
+      // Live & previous live classes when signed in
+      if (session?.token) {
+        const [currentLive, prevLive, testSeriesRes] = await Promise.all([
+          rwaFetchJson<{ items?: RwaLessonItem[] }>(
+            `/web/live-classes?scope=enrolled&courseId=${encodeURIComponent(rawCourseId)}&status=current&limit=20`,
+            { token: session.token, deviceId: session.deviceId }
+          ),
+          rwaFetchJson<{ items?: RwaLessonItem[] }>(
+            `/web/live-classes?scope=enrolled&courseId=${encodeURIComponent(rawCourseId)}&status=completed&limit=20`,
+            { token: session.token, deviceId: session.deviceId }
+          ),
+          rwaFetchJson<{
+            items?: Array<{
+              id?: string | number;
+              title?: string;
+              totalTests?: number;
+              testCount?: number;
+            }>;
+          }>(`/app/me/courses/${encodeURIComponent(rawCourseId)}/test-series`, {
+            token: session.token,
+            deviceId: session.deviceId
+          })
+        ]);
 
-      const rawTests = Array.isArray(cls.classTest) ? (cls.classTest as Array<Record<string, unknown>>) : [];
-      for (const t of rawTests) {
-        const tid = String(t.id || t._id || '').trim();
-        if (!tid || seenTestIds.has(tid)) continue;
-        seenTestIds.add(tid);
-        tests.push({
-          id: tid,
-          title: String(t.title || t.name || t.series_name || 'Practice Test').trim(),
-          questions: Number(t.totalquestion || t.totalQuestion || 0),
-          marks: Number(t.marks || 0),
-          durationMins: Number(t.series_time || 0),
-          classTitle: clsTitle,
-          classId: videoId
-        });
+        for (const item of currentLive.data?.items || []) {
+          const lid = String(item.id ?? '').trim();
+          if (lid) {
+            classMetaCache.set(`${rawCourseId}_${lid}`, {
+              title: String(item.title || 'Live Class'),
+              ytUrl: '',
+              streamUrl: '',
+              pdfs: [],
+              isLiveClass: true
+            });
+          }
+          live.push(mapRwaLessonToContentItem(item, rawCourseId, '-1'));
+        }
+        for (const item of prevLive.data?.items || []) {
+          const lid = String(item.id ?? '').trim();
+          if (lid) {
+            classMetaCache.set(`${rawCourseId}_${lid}`, {
+              title: String(item.title || 'Recorded Live Class'),
+              ytUrl: '',
+              streamUrl: '',
+              pdfs: [],
+              isLiveClass: true
+            });
+          }
+          recent.push(mapRwaLessonToContentItem(item, rawCourseId, '-1'));
+        }
+        for (const ts of testSeriesRes.data?.items || []) {
+          const tid = String(ts.id ?? '').trim();
+          if (!tid) continue;
+          tests.push({
+            id: tid,
+            title: String(ts.title || 'Test Series'),
+            questions: Number(ts.totalTests || ts.testCount || 0),
+            marks: 0,
+            durationMins: 0
+          });
+        }
+      }
+
+      // Include course demo-lessons and includedTestSeries from course detail
+      const [detailRes, demoRes] = await Promise.all([
+        rwaPaidCourseGet<{
+          includedTestSeries?: Array<{ id?: string | number; title?: string; testCount?: number }>;
+        }>(`/${encodeURIComponent(rawCourseId)}`, session),
+        rwaPaidCourseGet<{ items?: RwaLessonItem[] }>(
+          `/${encodeURIComponent(rawCourseId)}/demo-lessons`,
+          session
+        )
+      ]);
+
+      if (recent.length === 0 && demoRes.ok && demoRes.data?.items) {
+        for (const d of demoRes.data.items) {
+          recent.push(mapRwaLessonToContentItem(d, rawCourseId, '-1'));
+        }
+      }
+
+      if (tests.length === 0 && Array.isArray(detailRes.data?.includedTestSeries)) {
+        for (const ts of detailRes.data.includedTestSeries) {
+          const tid = String(ts.id ?? '').trim();
+          if (!tid) continue;
+          tests.push({
+            id: tid,
+            title: String(ts.title || 'Included Test Series'),
+            questions: Number(ts.testCount || 0),
+            marks: 0,
+            durationMins: 0
+          });
+        }
       }
     }
 
-    allVideoItems.sort((a, b) => b._sortTs - a._sortTs);
-    const recent = allVideoItems.slice(0, 25).map(({ _sortTs: _unused, ...rest }) => rest);
-
-    const payload = { live: liveItems, recent, tests };
+    const payload = { live, recent, tests };
     cache.set(cacheKey, { time: Date.now(), data: payload });
     return res.json(payload);
   } catch (err: unknown) {
     const error = err as Error;
-    console.error('Error in course_extras:', error.message);
+    console.error('Error in RWA course_extras:', error.message);
     return res.status(500).json({ live: [], recent: [], tests: [], error: error.message });
   }
 });
 
-// API: Video Details & Stream URL resolution
+// API: Video Details & Stream URL resolution via Rojgar With Ankit
 app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Request, res: Response) => {
-  const rawCourseId = req.query.course_id as string;
-  const videoId = req.query.video_id as string;
+  const courseId = String(req.query.course_id || '').trim();
+  const videoId = String(req.query.video_id || '').trim();
 
-  if (!rawCourseId || !videoId) {
+  if (!courseId || !videoId) {
     return res.status(400).json({ error: 'course_id and video_id are required' });
   }
 
-  const courseId = await resolveCourseId(rawCourseId);
-  const cacheKey = `video_${courseId}_${videoId}`;
+  const rawSession = resolveSessionFromReq(req);
+  const session = rawSession ? await ensureFreshSessionToken(rawSession) : null;
+  const cacheKey = `rwa_video_${courseId}_${videoId}_${session ? session.userId : 'anon'}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < VIDEO_CACHE_TTL) {
     return res.json(cached.data);
   }
 
-  const meta = classMetaCache.get(`${courseId}_${videoId}`) || classMetaCache.get(`${rawCourseId}_${videoId}`);
+  let meta = classMetaCache.get(`${courseId}_${videoId}`);
 
-  // If class has a direct YouTube link cached from folder metadata
-  if (meta?.ytUrl) {
-    const ytId = extractYoutubeId(meta.ytUrl);
-    if (ytId) {
+  // Cold-cache fallback for free courses if /video_details is requested directly
+  if (!meta && courseId.startsWith('free_')) {
+    const numericFreeId = courseId.slice('free_'.length);
+    try {
+      const liveRes = await rwaFetchJson<{ items?: RwaLessonItem[] }>(
+        `/web/courses/free/${encodeURIComponent(numericFreeId)}/live`
+      );
+      for (const lesson of liveRes.data?.items || []) {
+        mapRwaLessonToContentItem(lesson, courseId, '-1');
+      }
+      meta = classMetaCache.get(`${courseId}_${videoId}`);
+      if (!meta) {
+        const subRes = await rwaFetchJson<{ items?: RwaSubjectItem[] }>(
+          `/digital-courses/external-courses/${encodeURIComponent(numericFreeId)}/subjects?limit=50`
+        );
+        for (const sub of subRes.data?.items || []) {
+          const sid = String(sub.id ?? '').trim();
+          if (!sid) continue;
+          const chRes = await rwaFetchJson<{ items?: RwaChapterItem[] }>(
+            `/digital-courses/external-courses/${encodeURIComponent(numericFreeId)}/subjects/${encodeURIComponent(sid)}/chapters?limit=50`
+          );
+          for (const ch of chRes.data?.items || []) {
+            const chId = String(ch.id ?? '').trim();
+            if (!chId) continue;
+            const lesRes = await rwaFetchJson<{ items?: RwaLessonItem[] }>(
+              `/web/courses/free/${encodeURIComponent(numericFreeId)}/subjects/${encodeURIComponent(sid)}/chapters/${encodeURIComponent(chId)}/lessons?offset=0`
+            );
+            for (const lesson of lesRes.data?.items || []) {
+              mapRwaLessonToContentItem(lesson, courseId, `__FCHAP__:${numericFreeId}:${sid}:${chId}`);
+            }
+            if (classMetaCache.has(`${courseId}_${videoId}`)) break;
+          }
+          if (classMetaCache.has(`${courseId}_${videoId}`)) break;
+        }
+        meta = classMetaCache.get(`${courseId}_${videoId}`);
+      }
+    } catch {}
+  }
+
+  // Direct playback for free courses / cached demo videos
+  if (meta && (meta.ytUrl || meta.streamUrl)) {
+    const ytId = extractYoutubeId(meta.ytUrl || meta.streamUrl);
+    const payload = ytId
+      ? {
+          success: true,
+          video_id: videoId,
+          course_id: courseId,
+          title: meta.title,
+          decoded_video_link: ytId,
+          decoded_pdf_link: meta.pdfs[0]?.pdf_link || null
+        }
+      : {
+          success: true,
+          video_id: videoId,
+          course_id: courseId,
+          title: meta.title,
+          decoded_video_link: meta.streamUrl,
+          file_link: meta.streamUrl,
+          qualities: [{ quality: 'Auto', url: meta.streamUrl }],
+          decoded_pdf_link: meta.pdfs[0]?.pdf_link || null
+        };
+    cache.set(cacheKey, { time: Date.now(), data: payload });
+    return res.json(payload);
+  }
+
+  try {
+    const endpoint = meta?.isLiveClass
+      ? `/web/live-classes/${encodeURIComponent(videoId)}/access`
+      : `/digital-courses/paid-courses/lessons/${encodeURIComponent(videoId)}/access`;
+
+    const accessRes = await rwaFetchJson<{
+      title?: string;
+      thumbnailUrl?: string;
+      videoStatus?: string;
+      video?: {
+        provider?: string;
+        youtubeId?: string;
+        url?: string;
+        hlsUrl?: string;
+        playbackUrl?: string;
+        qualities?: Array<{ quality?: string; label?: string; url?: string }>;
+      };
+      pdfs?: Array<{ title?: string; url?: string } | string>;
+      error?: { code?: string; message?: string };
+    }>(endpoint, {
+      token: session?.token,
+      deviceId: session?.deviceId
+    });
+
+    if (!accessRes.ok || !accessRes.data) {
+      if (accessRes.status === 401) {
+        return res.status(401).json({
+          success: false,
+          error: 'Please sign in with your Rojgar With Ankit account to watch this lecture.'
+        });
+      }
+      if (accessRes.status === 403) {
+        return res.status(403).json({
+          success: false,
+          error: 'This lecture is locked. Enroll or purchase this batch on Rojgar With Ankit to unlock it.'
+        });
+      }
+      throw new Error(extractRwaErrorMessage(accessRes.data, `Upstream returned ${accessRes.status}`));
+    }
+
+    const data = accessRes.data;
+    const title = data.title || meta?.title || 'Rojgar With Ankit Lecture';
+    const firstPdf = Array.isArray(data.pdfs) && data.pdfs.length > 0
+      ? typeof data.pdfs[0] === 'string'
+        ? data.pdfs[0]
+        : data.pdfs[0]?.url || null
+      : meta?.pdfs[0]?.pdf_link || null;
+
+    if (data.video?.provider === 'youtube' && data.video.youtubeId) {
       const payload = {
         success: true,
         video_id: videoId,
         course_id: courseId,
-        title: meta.title || 'YouTube Class',
-        decoded_video_link: ytId,
-        decoded_pdf_link: meta.pdfUrl || null
+        title,
+        decoded_video_link: data.video.youtubeId,
+        decoded_pdf_link: firstPdf
       };
       cache.set(cacheKey, { time: Date.now(), data: payload });
       return res.json(payload);
     }
-  }
 
-  try {
-    const tryPlayPhp = async (cid: string) => {
-      const targetUrl = `${UPSTREAM_BASE}/play.php?course_id=${encodeURIComponent(cid)}&video_id=${encodeURIComponent(videoId)}`;
-      const r = await fetch(targetUrl, { headers: UPSTREAM_HEADERS });
-      if (!r.ok) return { ok: false as const, status: r.status, json: null };
-      const j = (await r.json().catch(() => null)) as {
-        state?: number;
-        msg?: string;
-        title?: string;
-        name?: string;
-        url?: string;
-        streamUrl?: string;
-        stream_url?: string;
-        hlsUrl?: string;
-        playbackUrl?: string;
-        videoUrl?: string;
-        data?: {
-          url?: string;
-          title?: string;
-          name?: string;
-          videoUrl?: string;
-          hlsUrl?: string;
-          playbackUrl?: string;
-          streamUrl?: string;
-          stream_url?: string;
-        };
-      } | null;
-      return { ok: true as const, status: r.status, json: j };
-    };
-
-    let attempt = await tryPlayPhp(courseId);
-    if ((!attempt.ok || !attempt.json || (attempt.json.state && attempt.json.state !== 200)) && rawCourseId !== courseId) {
-      attempt = await tryPlayPhp(rawCourseId);
-    }
-
-    if (!attempt.ok || !attempt.json) {
-      throw new Error(`Upstream returned ${attempt.status}`);
-    }
-
-    const json = attempt.json;
-    if (json.state && json.state !== 200) {
-      throw new Error(json.msg || `Video stream unavailable (${json.state})`);
-    }
-
-    const streamUrl = String(
-      json.data?.url ||
-        json.data?.hlsUrl ||
-        json.data?.playbackUrl ||
-        json.data?.videoUrl ||
-        json.data?.streamUrl ||
-        json.data?.stream_url ||
-        json.url ||
-        json.hlsUrl ||
-        json.playbackUrl ||
-        json.videoUrl ||
-        json.streamUrl ||
-        json.stream_url ||
-        ''
+    const rawStreamUrl = String(
+      data.video?.url || data.video?.hlsUrl || data.video?.playbackUrl || ''
     ).trim();
 
-    if (!streamUrl) {
-      throw new Error('Video stream URL not found');
+    if (!rawStreamUrl) {
+      return res.status(404).json({
+        success: false,
+        error:
+          data.videoStatus === 'processing'
+            ? 'This video is currently processing on Rojgar With Ankit. Please check again shortly.'
+            : 'Video stream URL is not available for this lesson.'
+      });
     }
 
-    const ytId = /youtube\.com|youtu\.be/i.test(streamUrl) ? extractYoutubeId(streamUrl) : '';
-    const title = meta?.title || json.data?.title || json.title || json.data?.name || json.name || 'Lecture Video';
+    const ytId = /youtube\.com|youtu\.be/i.test(rawStreamUrl) ? extractYoutubeId(rawStreamUrl) : '';
+    const qualities = Array.isArray(data.video?.qualities) && data.video.qualities.length > 0
+      ? data.video.qualities
+          .filter((q) => q.url)
+          .map((q) => ({ quality: q.quality || q.label || 'Auto', url: q.url! }))
+      : [{ quality: 'Auto (HLS)', url: rawStreamUrl }];
 
     const payload = ytId
       ? {
@@ -2164,41 +2478,40 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
           course_id: courseId,
           title,
           decoded_video_link: ytId,
-          decoded_pdf_link: meta?.pdfUrl || null
+          decoded_pdf_link: firstPdf
         }
       : {
           success: true,
           video_id: videoId,
           course_id: courseId,
           title,
-          decoded_video_link: streamUrl,
-          file_link: streamUrl,
-          qualities: [{ quality: 'Auto (HLS)', url: streamUrl }],
-          decoded_pdf_link: meta?.pdfUrl || null
+          decoded_video_link: rawStreamUrl,
+          file_link: rawStreamUrl,
+          qualities,
+          decoded_pdf_link: firstPdf
         };
 
     cache.set(cacheKey, { time: Date.now(), data: payload });
     return res.json(payload);
   } catch (err: unknown) {
     const error = err as Error;
-    console.error('Error in video_details:', error.message);
-    res.status(500).json({ success: false, error: error.message });
+    console.error('Error in RWA video_details:', error.message);
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// API: Proxy Thumbnails & Course Images (avoids CDN Referer hotlink 403s)
+// API: Proxy Thumbnails & Course Images (avoids CDN hotlink issues, SSRF-validated)
 app.get('/api/img_proxy', async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+  const rawUrl = String(req.query.url || '').trim();
+  if (!isSafeRemoteUrl(rawUrl)) {
     return res.status(400).send('Invalid url parameter');
   }
 
   try {
-    const response = await fetch(rawUrl, {
-      headers: {
-        'User-Agent': UPSTREAM_HEADERS['User-Agent'],
-        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
-      }
+    const response = await safeProxyFetch(rawUrl, {
+      'User-Agent': RWA_DEFAULT_HEADERS['User-Agent'],
+      Referer: `${RWA_SITE_BASE}/`,
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
     });
 
     if (!response.ok) {
@@ -2206,11 +2519,11 @@ app.get('/api/img_proxy', async (req: Request, res: Response) => {
     }
 
     const ct = response.headers.get('content-type') || 'image/jpeg';
-    if (!ct.startsWith('image/')) {
+    if (!ct.startsWith('image/') && !ct.includes('octet-stream')) {
       return res.status(404).send('Not an image');
     }
 
-    res.setHeader('Content-Type', ct);
+    res.setHeader('Content-Type', ct.includes('octet-stream') ? 'image/jpeg' : ct);
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('Access-Control-Allow-Origin', '*');
 
@@ -2223,91 +2536,55 @@ app.get('/api/img_proxy', async (req: Request, res: Response) => {
   }
 });
 
-// API: Proxy PDF / Notes (resolves play.php?type=pdf JSON -> signed CDN PDF binary)
+// API: Proxy PDF / Notes (SSRF-validated)
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl) {
-    return res.status(400).send('Missing url parameter');
+  const rawUrl = String(req.query.url || '').trim();
+  if (!isSafeRemoteUrl(rawUrl)) {
+    return res.status(400).send('Invalid url parameter');
   }
 
   try {
-    let targetPdfUrl = rawUrl;
-    let fileName = 'l2r_study_notes.pdf';
-
-    // If URL is a Vidyagram play.php?type=pdf resolver, resolve the signed CDN PDF URL first
-    if (rawUrl.includes('play.php') && rawUrl.includes('type=pdf')) {
-      const resolveRes = await fetch(rawUrl, { headers: UPSTREAM_HEADERS });
-      if (!resolveRes.ok) {
-        return res.status(resolveRes.status).send(`Failed to resolve PDF: ${resolveRes.statusText}`);
-      }
-      const resolveJson = (await resolveRes.json()) as {
-        state?: number;
-        msg?: string;
-        url?: string;
-        fileName?: string;
-        data?: { url?: string; fileName?: string };
-      };
-      const resolved = resolveJson.data?.url || resolveJson.url || '';
-      if (!resolved) {
-        return res.status(404).send(resolveJson.msg || 'PDF link not available');
-      }
-      targetPdfUrl = resolved;
-      fileName = resolveJson.data?.fileName || resolveJson.fileName || fileName;
-    }
-
-    const response = await fetch(targetPdfUrl, {
-      headers: {
-        'User-Agent': UPSTREAM_HEADERS['User-Agent'],
-        'Referer': `${UPSTREAM_BASE}/`
-      }
+    const response = await safeProxyFetch(rawUrl, {
+      'User-Agent': RWA_DEFAULT_HEADERS['User-Agent'],
+      Referer: `${RWA_SITE_BASE}/`
     });
 
     if (!response.ok) {
       return res.status(response.status).send(`Failed to fetch PDF: ${response.statusText}`);
     }
 
+    const fileName = 'rwa_study_notes.pdf';
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('Access-Control-Allow-Origin', '*');
 
     const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    res.end(buffer);
+    return res.end(Buffer.from(arrayBuffer));
   } catch (err: unknown) {
     const error = err as Error;
     console.error('Error in pdf proxy:', error.message);
-    res.status(500).send(`Error fetching PDF: ${error.message}`);
+    return res.status(500).send(`Error fetching PDF: ${error.message}`);
   }
 });
 
-// API: Video & Segment Proxy (supports HLS playlists + binary .ts/.m4s segments via hlsproxy.php)
+// API: Video & HLS Segment Proxy (SSRF-validated)
 app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl) {
-    return res.status(400).send('Missing url parameter');
+  const rawUrl = String(req.query.url || '').trim();
+  if (!isSafeRemoteUrl(rawUrl)) {
+    return res.status(400).send('Invalid url parameter');
   }
 
   try {
     const clientHeaders: Record<string, string> = {
-      'User-Agent': (req.headers['user-agent'] as string) || UPSTREAM_HEADERS['User-Agent'],
-      'Referer': `${UPSTREAM_BASE}/`
+      'User-Agent': (req.headers['user-agent'] as string) || RWA_DEFAULT_HEADERS['User-Agent'],
+      Referer: `${RWA_SITE_BASE}/`
     };
     if (req.headers.range) {
       clientHeaders.Range = req.headers.range as string;
     }
 
-    const upstreamProxyUrl = rawUrl.startsWith(`${UPSTREAM_BASE}/hlsproxy.php`)
-      ? rawUrl
-      : `${UPSTREAM_BASE}/hlsproxy.php?url=${encodeURIComponent(rawUrl)}`;
-
-    let response = await fetch(upstreamProxyUrl, { headers: clientHeaders });
-
-    // Fallback: direct fetch if hlsproxy returned error
-    if (!response.ok && upstreamProxyUrl !== rawUrl) {
-      response = await fetch(rawUrl, { headers: clientHeaders });
-    }
-
+    const response = await safeProxyFetch(rawUrl, clientHeaders);
     if (!response.ok) {
       return res.status(response.status).send('Video stream error');
     }
@@ -2316,14 +2593,11 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range');
 
-    // M3U8 Playlist -> rewrite upstream hlsproxy.php and relative segment URLs to local /video?url=
     const isPlaylist = ct.includes('mpegurl') || rawUrl.includes('.m3u8');
     if (isPlaylist) {
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
       let bodyText = await response.text();
       bodyText = bodyText
-        .replace(/https?:\/\/vidyagram\.studybeepro\.site\/hlsproxy\.php\?/gi, '/video?')
-        .replace(/\/hlsproxy\.php\?/gi, '/video?')
         .split(/\r?\n/)
         .map((line) => {
           const trimmed = line.trim();
@@ -2341,44 +2615,40 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
       return res.send(bodyText);
     }
 
-    // Binary .ts / .m4s / .mp4 segment
     res.setHeader('Content-Type', ct || 'video/mp2t');
     if (response.headers.get('content-range')) {
       res.setHeader('Content-Range', response.headers.get('content-range')!);
       res.status(206);
     }
 
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    const buffer = Buffer.from(await response.arrayBuffer());
     res.setHeader('Content-Length', buffer.length.toString());
     return res.end(buffer);
   } catch (err: unknown) {
     const error = err as Error;
     console.error('Error in video proxy:', error.message);
-    res.status(500).send('Stream proxy failure');
+    return res.status(500).send('Stream proxy failure');
   }
 });
 
-// API: MPD DASH stream proxy
+// API: MPD DASH stream proxy (SSRF-validated)
 app.get('/mpd', async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl) return res.status(400).send('Missing url');
+  const rawUrl = String(req.query.url || '').trim();
+  if (!isSafeRemoteUrl(rawUrl)) return res.status(400).send('Invalid url');
 
   try {
-    const upstreamUrl = `${UPSTREAM_BASE}/mpd?url=${encodeURIComponent(rawUrl)}`;
-    const response = await fetch(upstreamUrl, { headers: UPSTREAM_HEADERS });
-
+    const response = await safeProxyFetch(rawUrl, RWA_DEFAULT_HEADERS);
     if (!response.ok) return res.status(response.status).send('MPD error');
 
     const ct = response.headers.get('content-type') || 'application/dash+xml';
     res.setHeader('Content-Type', ct);
     res.setHeader('Access-Control-Allow-Origin', '*');
     const buf = Buffer.from(await response.arrayBuffer());
-    res.end(buf);
+    return res.end(buf);
   } catch (err: unknown) {
     const error = err as Error;
     console.error('Error in mpd proxy:', error.message);
-    res.status(500).send('MPD failure');
+    return res.status(500).send('MPD failure');
   }
 });
 
@@ -2401,7 +2671,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`L2R STUDY server running at http://0.0.0.0:${PORT}`);
+    console.log(`Rojgar With Ankit portal server running at http://0.0.0.0:${PORT}`);
   });
 }
 

@@ -13,12 +13,12 @@ import { PdfViewerModal } from './components/PdfViewerModal.tsx';
 import { TelegramModal } from './components/TelegramModal.tsx';
 import { AboutModal } from './components/AboutModal.tsx';
 import { LoginModal } from './components/LoginModal.tsx';
-import type { Batch, ContentItem, UserSession } from './types.ts';
+import type { Batch, ContentItem, RwaCategory, UserSession } from './types.ts';
 import localBatchesData from './data/batches.json';
 
-const CATALOG_CACHE_KEY = 'l2rstudy_catalog_cache';
-const ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
-const SESSION_STORAGE_KEY = 'l2rstudy_session';
+const CATALOG_CACHE_KEY = 'rwa_catalog_cache';
+const ENROLLED_STORAGE_KEY = 'rwa_enrolled';
+const SESSION_STORAGE_KEY = 'rwa_session';
 
 function mergeBatchLists(...lists: Array<Batch[] | undefined>): Batch[] {
   const map = new Map<string, Batch>();
@@ -51,7 +51,7 @@ function mergeUniqueStrings(...groups: Array<string[] | undefined>): string[] {
 }
 
 export default function App() {
-  // Batches state (seeded from local catalog cache if available, then refreshed from server)
+  // Batches state (seeded from local RWA catalog cache if available, then refreshed from server)
   const [batches, setBatches] = useState<Batch[]>(() => {
     try {
       const cached = localStorage.getItem(CATALOG_CACHE_KEY);
@@ -62,6 +62,11 @@ export default function App() {
     } catch {}
     return [];
   });
+  const [rwaCategories, setRwaCategories] = useState<RwaCategory[]>(() =>
+    Array.isArray((localBatchesData as { categories?: RwaCategory[] }).categories)
+      ? ((localBatchesData as { categories?: RwaCategory[] }).categories || [])
+      : []
+  );
   const [loadingBatches, setLoadingBatches] = useState<boolean>(() => {
     try {
       const cached = localStorage.getItem(CATALOG_CACHE_KEY);
@@ -80,17 +85,14 @@ export default function App() {
   // Enrolled list (persisted in localStorage & synced to backend when logged in)
   const [enrolledIds, setEnrolledIds] = useState<string[]>(() => {
     try {
-      const saved =
-        localStorage.getItem(ENROLLED_STORAGE_KEY) ||
-        localStorage.getItem('gbstudy_enrolled') ||
-        localStorage.getItem('studybee_wishlist');
+      const saved = localStorage.getItem(ENROLLED_STORAGE_KEY);
       return saved ? mergeUniqueStrings(JSON.parse(saved).map(String)) : [];
     } catch {
       return [];
     }
   });
 
-  // Active user session (persisted in localStorage)
+  // Active user session (persisted with opaque sessionId only; RWA auth tokens stay server-side)
   const [session, setSession] = useState<UserSession | null>(() => {
     try {
       const saved = localStorage.getItem(SESSION_STORAGE_KEY);
@@ -124,7 +126,6 @@ export default function App() {
     } catch {}
   };
 
-  const syncedMissingRef = React.useRef<boolean>(false);
   const batchesRef = React.useRef<Batch[]>(batches);
   batchesRef.current = batches;
 
@@ -132,7 +133,6 @@ export default function App() {
     async (activeSession?: UserSession | null, options?: { forceRefresh?: boolean }) => {
       try {
         const params = new URLSearchParams();
-        if (activeSession?.userId) params.set('user_id', activeSession.userId);
         if (options?.forceRefresh) params.set('refresh', '1');
         const query = params.toString() ? `?${params.toString()}` : '';
         const headers: Record<string, string> = {};
@@ -157,6 +157,10 @@ export default function App() {
             ? data.enrolledIds.map(String)
             : [];
 
+          if (Array.isArray(data?.categories) && data.categories.length > 0) {
+            setRwaCategories(data.categories as RwaCategory[]);
+          }
+
           if (accountEnrolledIds.length > 0) {
             setEnrolledIds((prev) => {
               const merged = mergeUniqueStrings(prev, accountEnrolledIds);
@@ -166,54 +170,15 @@ export default function App() {
           }
 
           if (fetched.length > 0 || accountUserBatches.length > 0) {
-            const legacySeedIds = new Set(
-              ((localBatchesData.new || []) as Batch[])
-                .map((b) => String(b.id))
-                .filter((id) => /^\d+$/.test(id))
-            );
-            const fetchedIdOrOldIds = new Set<string>();
-            for (const f of fetched) {
-              fetchedIdOrOldIds.add(String(f.id));
-              if (f.oldId) fetchedIdOrOldIds.add(String(f.oldId));
-            }
-
-            const missingToPersist = batchesRef.current.filter((p) => {
-              const pid = String(p.id);
-              if (fetchedIdOrOldIds.has(pid)) return false;
-              if (legacySeedIds.has(pid) && /^\d+$/.test(pid)) return false;
-              return Boolean(p.title && p.title.trim());
-            });
-
-            setBatches((prev) => {
-              const extras = prev.filter((p) => {
-                const pid = String(p.id);
-                if (fetchedIdOrOldIds.has(pid)) return false;
-                if (legacySeedIds.has(pid) && /^\d+$/.test(pid)) return false;
-                return Boolean(p.title && p.title.trim());
-              });
-              const merged = mergeBatchLists(fetched, accountUserBatches, extras);
-              persistCatalogLocal(merged);
-              return merged;
-            });
-
-            if (missingToPersist.length > 0 && (!syncedMissingRef.current || options?.forceRefresh)) {
-              syncedMissingRef.current = true;
-              fetch('/api/batches', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  batches: missingToPersist,
-                  fromClientCache: true,
-                  preserveOrder: true
-                })
-              }).catch(() => {});
-            }
+            const merged = mergeBatchLists(accountUserBatches, fetched);
+            setBatches(merged);
+            persistCatalogLocal(merged);
             return;
           }
         }
         setBatches((prev) => (prev.length > 0 ? prev : ((localBatchesData.new || []) as Batch[])));
       } catch (err) {
-        console.warn('Using cached/local batches data:', err);
+        console.warn('Using cached/local RWA batches data:', err);
         setBatches((prev) => (prev.length > 0 ? prev : ((localBatchesData.new || []) as Batch[])));
       } finally {
         setLoadingBatches(false);
@@ -222,13 +187,12 @@ export default function App() {
     []
   );
 
-  // Restore session & fetch full catalog on mount
+  // Restore session & fetch full RWA catalog on mount
   useEffect(() => {
     let cancelled = false;
 
     async function init() {
-      const currentSess = session;
-      let needsLazySync = Boolean(currentSess && !currentSess.sessionId && (currentSess.userId || currentSess.mobile));
+      let currentSess = session;
 
       if (currentSess?.sessionId) {
         try {
@@ -246,6 +210,7 @@ export default function App() {
               syncedBatches?: Batch[];
             };
             if (sessData.session) {
+              currentSess = sessData.session;
               setSession(sessData.session);
               try {
                 localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessData.session));
@@ -260,64 +225,17 @@ export default function App() {
             }
             if (Array.isArray(sessData.syncedBatches) && sessData.syncedBatches.length > 0) {
               setBatches((prev) => {
-                const merged = mergeBatchLists(prev, sessData.syncedBatches);
+                const merged = mergeBatchLists(sessData.syncedBatches, prev);
                 persistCatalogLocal(merged);
                 return merged;
               });
             }
           } else if (!cancelled && sessRes.status === 401) {
-            needsLazySync = true;
-          }
-        } catch {}
-      }
-
-      if (!cancelled && needsLazySync && currentSess && (currentSess.userId || currentSess.mobile)) {
-        // Session expired or password-synced on server; re-sync bidirectionally without losing client batches or enrolled list
-        try {
-          const localEnrolledSnapshot = enrolledIds;
-          const localEnrolledBatchObjs = batches.filter((b) =>
-            localEnrolledSnapshot.includes(String(b.id))
-          );
-          const hasLocalState = localEnrolledSnapshot.length > 0 || localEnrolledBatchObjs.length > 0;
-
-          const syncRes = await fetch(
-            hasLocalState
-              ? '/api/user/sync'
-              : `/api/user/sync?user_id=${encodeURIComponent(currentSess.userId)}&mobile=${encodeURIComponent(currentSess.mobile || '')}&email=${encodeURIComponent(currentSess.email || '')}`,
-            hasLocalState
-              ? {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    userId: currentSess.userId,
-                    mobile: currentSess.mobile || '',
-                    email: currentSess.email || '',
-                    firstName: currentSess.firstName || '',
-                    enrolledIds: localEnrolledSnapshot,
-                    batches: localEnrolledBatchObjs
-                  })
-                }
-              : undefined
-          );
-          if (syncRes.ok) {
-            const syncData = (await syncRes.json()) as {
-              enrolledIds?: string[];
-              syncedBatches?: Batch[];
-            };
-            if (Array.isArray(syncData.enrolledIds)) {
-              setEnrolledIds((prev) => {
-                const merged = mergeUniqueStrings(prev, syncData.enrolledIds);
-                persistEnrolledLocal(merged);
-                return merged;
-              });
-            }
-            if (Array.isArray(syncData.syncedBatches)) {
-              setBatches((prev) => {
-                const merged = mergeBatchLists(prev, syncData.syncedBatches);
-                persistCatalogLocal(merged);
-                return merged;
-              });
-            }
+            currentSess = null;
+            setSession(null);
+            try {
+              localStorage.removeItem(SESSION_STORAGE_KEY);
+            } catch {}
           }
         } catch {}
       }
@@ -362,7 +280,7 @@ export default function App() {
         : [...prev, idStr];
       persistEnrolledLocal(next);
 
-      if (session?.userId) {
+      if (session?.sessionId) {
         const matchedBatch = batches.find((b) => String(b.id) === idStr);
         fetch('/api/user/sync', {
           method: 'POST',
@@ -372,8 +290,6 @@ export default function App() {
           },
           body: JSON.stringify({
             sessionId: session.sessionId,
-            userId: session.userId,
-            mobile: session.mobile,
             enrolledIds: next,
             replaceEnrolled: true,
             batches: matchedBatch ? [matchedBatch] : []
@@ -385,7 +301,7 @@ export default function App() {
     });
   };
 
-  // Login / Sync / Logout handlers (immediately fetch account batches, update live UI, and persist to public/batches.json)
+  // Login / Sync / Logout handlers
   const enrolledIdsRef = React.useRef<string[]>(enrolledIds);
   enrolledIdsRef.current = enrolledIds;
 
@@ -405,123 +321,23 @@ export default function App() {
     persistEnrolledLocal(nextEnrolledIds);
 
     const immediateMerged = mergeBatchLists(
+      payload.syncedBatches,
       payload.catalogBatches,
-      batchesRef.current,
-      payload.syncedBatches
+      batchesRef.current
     );
     setBatches(immediateMerged);
     persistCatalogLocal(immediateMerged);
     setLoadingBatches(false);
 
-    // Immediately trigger batch fetch for the newly logged-in account & persist discovered batches to public/batches.json
     void (async () => {
       try {
-        const headers: Record<string, string> = {};
-        if (payload.session.sessionId) headers['X-Session-Id'] = payload.session.sessionId;
-
-        let discoveredEnrolled = [...nextEnrolledIds];
-        let discoveredBatches = [...(payload.syncedBatches || [])];
-
-        // 1. Pull latest session / user-sync state for the logged-in account
-        if (payload.session.sessionId) {
-          const sessRes = await fetch(
-            `/api/auth/session?session_id=${encodeURIComponent(payload.session.sessionId)}`,
-            { cache: 'no-store', headers }
-          ).catch(() => null);
-          if (sessRes?.ok) {
-            const sessData = (await sessRes.json().catch(() => null)) as {
-              enrolledIds?: string[];
-              syncedBatches?: Batch[];
-            } | null;
-            if (sessData) {
-              if (Array.isArray(sessData.enrolledIds)) {
-                discoveredEnrolled = mergeUniqueStrings(discoveredEnrolled, sessData.enrolledIds);
-              }
-              if (Array.isArray(sessData.syncedBatches)) {
-                discoveredBatches = mergeBatchLists(discoveredBatches, sessData.syncedBatches);
-              }
-            }
-          }
-        } else if (payload.session.userId || payload.session.mobile) {
-          const syncRes = await fetch(
-            `/api/user/sync?user_id=${encodeURIComponent(payload.session.userId)}&mobile=${encodeURIComponent(payload.session.mobile || '')}`,
-            { cache: 'no-store' }
-          ).catch(() => null);
-          if (syncRes?.ok) {
-            const syncData = (await syncRes.json().catch(() => null)) as {
-              enrolledIds?: string[];
-              syncedBatches?: Batch[];
-            } | null;
-            if (syncData) {
-              if (Array.isArray(syncData.enrolledIds)) {
-                discoveredEnrolled = mergeUniqueStrings(discoveredEnrolled, syncData.enrolledIds);
-              }
-              if (Array.isArray(syncData.syncedBatches)) {
-                discoveredBatches = mergeBatchLists(discoveredBatches, syncData.syncedBatches);
-              }
-            }
-          }
-        }
-
-        // 2. Refresh full catalog + user-specific batches and update live UI immediately
         await fetchAndMergeBatches(payload.session, { forceRefresh: true });
-
-        if (discoveredEnrolled.length > 0) {
-          setEnrolledIds((prev) => {
-            const merged = mergeUniqueStrings(prev, discoveredEnrolled);
-            persistEnrolledLocal(merged);
-            return merged;
-          });
-        }
-
-        if (discoveredBatches.length > 0) {
-          setBatches((prev) => {
-            const merged = mergeBatchLists(prev, discoveredBatches);
-            persistCatalogLocal(merged);
-            return merged;
-          });
-
-          // 3. Persist discovered batches cleanly into public/batches.json & user_store without duplicates
-          await fetch('/api/batches', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              batches: discoveredBatches,
-              fromClientCache: true,
-              preserveOrder: true
-            })
-          }).catch(() => {});
-        }
-
-        const currentPool = mergeBatchLists(immediateMerged, batchesRef.current);
-        const enrolledBatchObjs = currentPool.filter((b) =>
-          discoveredEnrolled.includes(String(b.id))
-        );
-        const batchesToSync = mergeBatchLists(discoveredBatches, enrolledBatchObjs);
-        if (payload.session.userId || payload.session.mobile) {
-          await fetch('/api/user/sync', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(payload.session.sessionId ? { 'X-Session-Id': payload.session.sessionId } : {})
-            },
-            body: JSON.stringify({
-              sessionId: payload.session.sessionId,
-              userId: payload.session.userId,
-              mobile: payload.session.mobile,
-              email: payload.session.email || '',
-              firstName: payload.session.firstName,
-              enrolledIds: discoveredEnrolled,
-              batches: batchesToSync
-            })
-          }).catch(() => {});
-        }
       } catch {}
     })();
   };
 
   const handleSyncNow = async () => {
-    if (!session) return;
+    if (!session?.sessionId) return;
     const syncedLocalBatches = batches.filter((b) => enrolledIds.includes(String(b.id)));
     const res = await fetch('/api/user/sync', {
       method: 'POST',
@@ -531,10 +347,6 @@ export default function App() {
       },
       body: JSON.stringify({
         sessionId: session.sessionId,
-        userId: session.userId,
-        mobile: session.mobile,
-        email: session.email || '',
-        firstName: session.firstName,
         enrolledIds,
         batches: syncedLocalBatches
       })
@@ -548,7 +360,7 @@ export default function App() {
       });
       if (Array.isArray(data.syncedBatches) && data.syncedBatches.length > 0) {
         setBatches((prev) => {
-          const merged = mergeBatchLists(prev, data.syncedBatches);
+          const merged = mergeBatchLists(data.syncedBatches, prev);
           persistCatalogLocal(merged);
           return merged;
         });
@@ -574,7 +386,6 @@ export default function App() {
     try {
       localStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {}
-    // Keep full catalog & enrolled list intact without clearing or breaking the catalog view
   };
 
   // Open batch
@@ -595,17 +406,31 @@ export default function App() {
     window.history.pushState({}, '', url.toString());
   };
 
-  // Categories list
-  const categories = [
-    'All',
-    'Maths Special',
-    'English',
-    'Reasoning',
-    'GS & GK',
-    'Science',
-    'Railway & SSC',
-    'Mastery & Computer'
-  ];
+  // Dynamic Categories from live Rojgar With Ankit categories + Free Courses
+  const categories = useMemo(() => {
+    const dynamicCats: string[] = [];
+    const seen = new Set<string>(['all', 'free courses']);
+
+    for (const c of rwaCategories) {
+      const title = String(c?.title || '').trim();
+      const lower = title.toLowerCase();
+      if (!title || lower === 'all courses' || seen.has(lower)) continue;
+      seen.add(lower);
+      dynamicCats.push(title);
+    }
+
+    if (dynamicCats.length === 0) {
+      for (const b of batches) {
+        const cat = String(b.category || '').trim();
+        const lower = cat.toLowerCase();
+        if (!cat || lower === 'all courses' || lower === 'rojgar with ankit' || seen.has(lower)) continue;
+        seen.add(lower);
+        dynamicCats.push(cat);
+      }
+    }
+
+    return ['All', 'Free Courses', ...dynamicCats];
+  }, [rwaCategories, batches]);
 
   // Filter batches
   const filteredBatches = useMemo(() => {
@@ -616,46 +441,26 @@ export default function App() {
     }
 
     if (selectedCategory !== 'All') {
-      const cat = selectedCategory.toLowerCase();
+      const cat = selectedCategory.toLowerCase().trim();
       list = list.filter((b) => {
-        const title = b.title.toLowerCase();
-        if (cat.includes('math')) return title.includes('math');
-        if (cat.includes('english'))
-          return (
-            title.includes('english') ||
-            title.includes('vocab') ||
-            title.includes('grammer') ||
-            title.includes('comprehension')
-          );
-        if (cat.includes('reasoning')) return title.includes('reasoning');
-        if (cat.includes('gs') || cat.includes('gk')) return title.includes('gs') || title.includes('gk');
-        if (cat.includes('science')) return title.includes('science');
-        if (cat.includes('railway') || cat.includes('ssc'))
-          return (
-            title.includes('railway') ||
-            title.includes('vande') ||
-            title.includes('ssc') ||
-            title.includes('cgl') ||
-            title.includes('chsl') ||
-            title.includes('gd') ||
-            title.includes('upsi') ||
-            title.includes('police') ||
-            title.includes('pet')
-          );
-        if (cat.includes('mastery') || cat.includes('computer'))
-          return (
-            title.includes('computer') ||
-            title.includes('ai') ||
-            title.includes('graphic') ||
-            title.includes('editing')
-          );
-        return true;
+        if (cat === 'free courses') {
+          return Boolean(b.isFree || b.access === 'free' || b.category?.toLowerCase() === 'free courses');
+        }
+        if (b.category?.toLowerCase() === cat) return true;
+        if (Array.isArray(b.tags) && b.tags.some((t) => t.toLowerCase() === cat)) return true;
+        return b.title.toLowerCase().includes(cat);
       });
     }
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
-      list = list.filter((b) => b.title.toLowerCase().includes(q) || String(b.id).includes(q));
+      list = list.filter(
+        (b) =>
+          b.title.toLowerCase().includes(q) ||
+          String(b.id).toLowerCase().includes(q) ||
+          (b.category && b.category.toLowerCase().includes(q)) ||
+          (Array.isArray(b.tags) && b.tags.some((t) => t.toLowerCase().includes(q)))
+      );
     }
 
     return list;
@@ -723,6 +528,7 @@ export default function App() {
           <CourseView
             batch={activeBatch}
             userId={session?.userId}
+            sessionId={session?.sessionId}
             onBackToHome={handleBackToHome}
             onPlayVideo={handlePlayVideo}
             onOpenPdf={(url, title) => setActivePdf({ url, title })}
@@ -737,7 +543,7 @@ export default function App() {
               </div>
               <input
                 type="text"
-                placeholder="Search Vidyagram batches..."
+                placeholder="Search Rojgar With Ankit batches..."
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
@@ -839,6 +645,7 @@ export default function App() {
           courseId={activeVideo.item.course_id || activeBatch.id}
           videoId={activeVideo.item.id}
           userId={session?.userId}
+          sessionId={session?.sessionId}
           videoTitle={activeVideo.item.Title || activeVideo.item.title}
           onClose={() => setActiveVideo(null)}
           onOpenPdf={(url, title) => setActivePdf({ url, title })}
@@ -886,7 +693,7 @@ export default function App() {
       {/* Minimal Footer */}
       <footer className="w-full border-t border-white/[0.06] bg-[#06070a] py-6 px-3 sm:px-6 lg:px-8 text-zinc-500 text-xs">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <p>© {new Date().getFullYear()} L2R STUDY</p>
+          <p>© {new Date().getFullYear()} Rojgar With Ankit</p>
           <div className="flex flex-wrap items-center justify-center sm:justify-end gap-4 sm:gap-5">
             <button
               onClick={() => {

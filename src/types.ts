@@ -1,10 +1,25 @@
 export interface Batch {
   id: number | string;
   oldId?: string;
+  slug?: string;
   title: string;
   thumbnail: string;
   category?: string;
+  tags?: string[];
   tag?: string;
+  access?: string;
+  priceLabel?: string;
+  validityLabel?: string;
+  summary?: string;
+  hasDemo?: boolean;
+  isFree?: boolean;
+}
+
+export interface RwaCategory {
+  id: string;
+  title: string;
+  tint?: string;
+  courseCount?: number;
 }
 
 export interface UserSession {
@@ -13,7 +28,6 @@ export interface UserSession {
   mobile: string;
   email?: string;
   firstName?: string;
-  token?: string;
   syncedAt?: string;
 }
 
