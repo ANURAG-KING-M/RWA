@@ -18,7 +18,27 @@ import localBatchesData from './data/batches.json';
 
 const CATALOG_CACHE_KEY = 'rwa_catalog_cache';
 const ENROLLED_STORAGE_KEY = 'rwa_enrolled';
+const UNPINNED_STORAGE_KEY = 'rwa_unpinned';
 const SESSION_STORAGE_KEY = 'rwa_session';
+
+function getUnpinnedLocal(): string[] {
+  try {
+    const raw = localStorage.getItem(UNPINNED_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as unknown[]).map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveUnpinnedLocal(ids: string[]) {
+  try {
+    if (ids.length === 0) {
+      localStorage.removeItem(UNPINNED_STORAGE_KEY);
+    } else {
+      localStorage.setItem(UNPINNED_STORAGE_KEY, JSON.stringify(ids));
+    }
+  } catch {}
+}
 
 function mergeBatchLists(...lists: Array<Batch[] | undefined>): Batch[] {
   const map = new Map<string, Batch>();
@@ -156,14 +176,19 @@ export default function App() {
           const accountEnrolledIds = Array.isArray(data?.enrolledIds)
             ? data.enrolledIds.map(String)
             : [];
+          const unpinnedSet = new Set(getUnpinnedLocal());
+          const serverUnlockedIds = Array.isArray(data?.unlockedIds)
+            ? data.unlockedIds.map(String).filter((id: string) => !unpinnedSet.has(id))
+            : [];
+          const combinedServerEnrolled = mergeUniqueStrings(accountEnrolledIds, serverUnlockedIds);
 
           if (Array.isArray(data?.categories) && data.categories.length > 0) {
             setRwaCategories(data.categories as RwaCategory[]);
           }
 
-          if (accountEnrolledIds.length > 0) {
+          if (combinedServerEnrolled.length > 0) {
             setEnrolledIds((prev) => {
-              const merged = mergeUniqueStrings(prev, accountEnrolledIds);
+              const merged = mergeUniqueStrings(prev, combinedServerEnrolled);
               persistEnrolledLocal(merged);
               return merged;
             });
@@ -207,6 +232,7 @@ export default function App() {
             const sessData = (await sessRes.json()) as {
               session?: UserSession;
               enrolledIds?: string[];
+              unlockedIds?: string[];
               syncedBatches?: Batch[];
             };
             if (sessData.session) {
@@ -216,9 +242,10 @@ export default function App() {
                 localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessData.session));
               } catch {}
             }
-            if (Array.isArray(sessData.enrolledIds) && sessData.enrolledIds.length > 0) {
+            const restoredIds = mergeUniqueStrings(sessData.enrolledIds, sessData.unlockedIds);
+            if (restoredIds.length > 0) {
               setEnrolledIds((prev) => {
-                const merged = mergeUniqueStrings(prev, sessData.enrolledIds);
+                const merged = mergeUniqueStrings(prev, restoredIds);
                 persistEnrolledLocal(merged);
                 return merged;
               });
@@ -275,10 +302,12 @@ export default function App() {
   const handleToggleEnroll = (batchId: string | number) => {
     const idStr = String(batchId);
     setEnrolledIds((prev) => {
-      const next = prev.includes(idStr)
-        ? prev.filter((id) => id !== idStr)
-        : [...prev, idStr];
+      const removing = prev.includes(idStr);
+      const next = removing ? prev.filter((id) => id !== idStr) : [...prev, idStr];
       persistEnrolledLocal(next);
+
+      const currentUnpinned = getUnpinnedLocal().filter((id) => id !== idStr);
+      saveUnpinnedLocal(removing ? [...currentUnpinned, idStr] : currentUnpinned);
 
       if (session?.sessionId) {
         const matchedBatch = batches.find((b) => String(b.id) === idStr);
@@ -308,6 +337,7 @@ export default function App() {
   const handleLoginSuccess = (payload: {
     session: UserSession;
     enrolledIds: string[];
+    unlockedIds?: string[];
     syncedBatches: Batch[];
     catalogBatches?: Batch[];
   }) => {
@@ -316,7 +346,11 @@ export default function App() {
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload.session));
     } catch {}
 
-    const nextEnrolledIds = mergeUniqueStrings(enrolledIdsRef.current, payload.enrolledIds);
+    const verifiedIncoming = mergeUniqueStrings(payload.enrolledIds, payload.unlockedIds);
+    const verifiedSet = new Set(verifiedIncoming);
+    saveUnpinnedLocal(getUnpinnedLocal().filter((id) => !verifiedSet.has(id)));
+
+    const nextEnrolledIds = mergeUniqueStrings(enrolledIdsRef.current, verifiedIncoming);
     setEnrolledIds(nextEnrolledIds);
     persistEnrolledLocal(nextEnrolledIds);
 
@@ -352,9 +386,16 @@ export default function App() {
       })
     });
     if (res.ok) {
-      const data = (await res.json()) as { enrolledIds?: string[]; syncedBatches?: Batch[] };
+      const data = (await res.json()) as {
+        enrolledIds?: string[];
+        unlockedIds?: string[];
+        syncedBatches?: Batch[];
+      };
+      const syncedIds = mergeUniqueStrings(data.enrolledIds, data.unlockedIds);
+      const syncedSet = new Set(syncedIds);
+      saveUnpinnedLocal(getUnpinnedLocal().filter((id) => !syncedSet.has(id)));
       setEnrolledIds((prev) => {
-        const merged = mergeUniqueStrings(prev, data.enrolledIds);
+        const merged = mergeUniqueStrings(prev, syncedIds);
         persistEnrolledLocal(merged);
         return merged;
       });

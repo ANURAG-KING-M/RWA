@@ -85,6 +85,7 @@ export interface VideoDetails {
   player_url?: string;
   qualities?: VideoQuality[];
   decoded_pdf_link?: string | null;
+  class_pdfs?: AttachedPdf[];
   source?: string;
 }
 

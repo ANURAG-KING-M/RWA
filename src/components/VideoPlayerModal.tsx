@@ -363,7 +363,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const currentTitle = videoTitle || videoData?.title || 'Lecture Video';
-  const notesUrl = videoData?.decoded_pdf_link;
+  const notesUrl = videoData?.decoded_pdf_link || videoData?.class_pdfs?.[0]?.pdf_link || null;
 
   return (
     <div

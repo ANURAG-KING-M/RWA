@@ -25,6 +25,7 @@ interface LoginModalProps {
   onLoginSuccess: (payload: {
     session: UserSession;
     enrolledIds: string[];
+    unlockedIds?: string[];
     syncedBatches: Batch[];
     catalogBatches?: Batch[];
   }) => void;
@@ -140,6 +141,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         msg?: string;
         session?: UserSession;
         enrolledIds?: string[];
+        unlockedIds?: string[];
         syncedBatches?: Batch[];
         catalogBatches?: Batch[];
       };
@@ -148,6 +150,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         onLoginSuccess({
           session: data.session,
           enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
+          unlockedIds: Array.isArray(data.unlockedIds) ? data.unlockedIds : [],
           syncedBatches: Array.isArray(data.syncedBatches) ? data.syncedBatches : [],
           catalogBatches: Array.isArray(data.catalogBatches) ? data.catalogBatches : undefined
         });
@@ -201,6 +204,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         msg?: string;
         session?: UserSession;
         enrolledIds?: string[];
+        unlockedIds?: string[];
         syncedBatches?: Batch[];
         catalogBatches?: Batch[];
       };
@@ -218,6 +222,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         onLoginSuccess({
           session: data.session,
           enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
+          unlockedIds: Array.isArray(data.unlockedIds) ? data.unlockedIds : [],
           syncedBatches: Array.isArray(data.syncedBatches) ? data.syncedBatches : [],
           catalogBatches: Array.isArray(data.catalogBatches) ? data.catalogBatches : undefined
         });
@@ -275,6 +280,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         error?: string;
         session?: UserSession;
         enrolledIds?: string[];
+        unlockedIds?: string[];
         syncedBatches?: Batch[];
         catalogBatches?: Batch[];
       };
@@ -301,6 +307,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         : undefined;
       let fetchedUserBatches: Batch[] = [];
       let fetchedEnrolledIds: string[] = [];
+      let fetchedUnlockedIds: string[] = [];
 
       const batchesRes = await fetch('/api/batches?refresh=1', {
         cache: 'no-store',
@@ -315,12 +322,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           old?: Batch[];
           userBatches?: Batch[];
           enrolledIds?: string[];
+          unlockedIds?: string[];
         } | null;
         if (bData) {
           const freshList = [...(bData.new || []), ...(bData.old || [])];
           if (freshList.length > 0) fetchedCatalog = freshList;
           if (Array.isArray(bData.userBatches)) fetchedUserBatches = bData.userBatches;
           if (Array.isArray(bData.enrolledIds)) fetchedEnrolledIds = bData.enrolledIds;
+          if (Array.isArray(bData.unlockedIds)) fetchedUnlockedIds = bData.unlockedIds;
         }
       }
 
@@ -329,6 +338,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           ...localEnrolledIds,
           ...(Array.isArray(loginData.enrolledIds) ? loginData.enrolledIds : []),
           ...fetchedEnrolledIds
+        ])
+      );
+      const mergedUnlocked = Array.from(
+        new Set([
+          ...(Array.isArray(loginData.unlockedIds) ? loginData.unlockedIds : []),
+          ...fetchedUnlockedIds
         ])
       );
       const mergedSyncedMap = new Map<string, Batch>();
@@ -342,6 +357,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       onLoginSuccess({
         session: loginData.session,
         enrolledIds: mergedEnrolled,
+        unlockedIds: mergedUnlocked,
         syncedBatches: Array.from(mergedSyncedMap.values()),
         catalogBatches: fetchedCatalog
       });
