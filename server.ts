@@ -250,6 +250,10 @@ const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
 const ACCESS_STORE_FILE = path.join(DATA_DIR, 'access_store.json');
 const CREDENTIALS_FILE = path.join(DATA_DIR, 'credentials.json');
 const CREDENTIALS_BACKUP_FILE = path.join(DATA_DIR, 'credentials.backup.json');
+const PHONE_PASSWORD_FILE = path.join(DATA_DIR, 'phone_password.json');
+const PHONE_PASSWORD_BACKUP_FILE = path.join(DATA_DIR, 'phone_password.backup.json');
+const OTP_USERS_FILE = path.join(DATA_DIR, 'otp_users.json');
+const OTP_USERS_BACKUP_FILE = path.join(DATA_DIR, 'otp_users.backup.json');
 const CATALOG_CACHE_FILE = path.join(DATA_DIR, 'catalog_cache.json');
 const PUBLIC_BATCHES_FILE = path.join(__dirname, 'public', 'batches.json');
 const DIST_BATCHES_FILE = path.join(__dirname, 'dist', 'batches.json');
@@ -259,6 +263,11 @@ let lastPublicBatchesMtime = 0;
 
 function isSafeRecordKey(key: string): boolean {
   return Boolean(key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+function normalizePhoneNumber(raw?: string): string {
+  const digits = String(raw || '').replace(/\D+/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : '';
 }
 
 function ensureDataDir() {
@@ -428,11 +437,14 @@ interface CredentialUnlockedBatch {
   unlockedAt?: string;
 }
 
+type AuthStoreKind = 'credentials' | 'phone_password' | 'otp_users';
+
 interface CredentialUserRecord {
   id: string;
-  loginId: string;
+  loginId?: string;
+  phone?: string;
   accountKey: string;
-  password: string;
+  password?: string;
   unlockedBatchIds: string[];
   unlockedBatches: CredentialUnlockedBatch[];
   createdAt: string;
@@ -443,6 +455,15 @@ interface PersistedCredentialsStore {
   version: number;
   updatedAt: string;
   users: Record<string, CredentialUserRecord>;
+}
+
+interface AuthStoreBucketConfig {
+  kind: AuthStoreKind;
+  label: string;
+  mainFile: string;
+  backupFile: string;
+  requirePassword: boolean;
+  store: PersistedCredentialsStore;
 }
 
 function loadUserStore(): PersistedUserStore {
@@ -474,7 +495,10 @@ function loadAccessStore(): PersistedAccessStore {
   };
 }
 
-function parseCredentialsFile(filePath: string): PersistedCredentialsStore | null {
+function parseAuthStoreFile(
+  filePath: string,
+  requirePassword: boolean
+): PersistedCredentialsStore | null {
   try {
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, 'utf8');
@@ -490,10 +514,13 @@ function parseCredentialsFile(filePath: string): PersistedCredentialsStore | nul
       if (!isSafeRecordKey(key) || !Object.hasOwn(parsed.users, key)) continue;
       const entry = parsed.users[key] as Partial<CredentialUserRecord> | undefined;
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const id = String(entry.id || key).trim();
-      const loginId = String(entry.loginId || id).trim();
+
+      const phone = normalizePhoneNumber(entry.phone || (entry.loginId && !entry.loginId.includes('@') ? entry.loginId : ''));
+      const id = String(entry.id || entry.loginId || phone || key).trim();
+      const loginId = entry.loginId ? String(entry.loginId).trim() : '';
       const password = typeof entry.password === 'string' ? entry.password : '';
-      if (!id || !password || !isSafeRecordKey(id)) continue;
+      if (!id || !isSafeRecordKey(id)) continue;
+      if (requirePassword && !password) continue;
 
       const seenBatchIds = new Set<string>();
       const unlockedBatchIds: string[] = [];
@@ -529,11 +556,16 @@ function parseCredentialsFile(filePath: string): PersistedCredentialsStore | nul
       }
 
       const recordKey = isSafeRecordKey(key) ? key : id;
+      const resolvedAccountKey = String(
+        entry.accountKey || getAccountKey(id, phone || undefined, loginId || undefined)
+      ).trim();
+
       cleanUsers[recordKey] = {
         id,
-        loginId,
-        accountKey: String(entry.accountKey || getAccountKey(id, undefined, loginId)).trim(),
-        password,
+        ...(loginId ? { loginId } : {}),
+        ...(phone ? { phone } : {}),
+        accountKey: resolvedAccountKey,
+        ...(requirePassword ? { password } : {}),
         unlockedBatchIds,
         unlockedBatches: Array.from(batchMap.values()),
         createdAt: String(entry.createdAt || nowIso),
@@ -551,34 +583,39 @@ function parseCredentialsFile(filePath: string): PersistedCredentialsStore | nul
   }
 }
 
-function loadCredentialsStore(): PersistedCredentialsStore {
-  const mainParsed = parseCredentialsFile(CREDENTIALS_FILE);
+function loadAuthStoreBucket(
+  label: string,
+  mainFile: string,
+  backupFile: string,
+  requirePassword: boolean
+): PersistedCredentialsStore {
+  const mainParsed = parseAuthStoreFile(mainFile, requirePassword);
   if (mainParsed) {
-    const backupParsed = parseCredentialsFile(CREDENTIALS_BACKUP_FILE);
+    const backupParsed = parseAuthStoreFile(backupFile, requirePassword);
     if (!backupParsed) {
       try {
-        atomicWriteJsonFile(CREDENTIALS_BACKUP_FILE, mainParsed);
+        atomicWriteJsonFile(backupFile, mainParsed);
       } catch (err) {
-        console.warn('Could not initialize credentials backup file:', (err as Error).message);
+        console.warn(`Could not initialize ${label} backup file:`, (err as Error).message);
       }
     }
     return mainParsed;
   }
 
-  if (fs.existsSync(CREDENTIALS_FILE)) {
+  if (fs.existsSync(mainFile)) {
     try {
-      const corruptCopy = `${CREDENTIALS_FILE}.corrupt.${Date.now()}.bak`;
-      fs.copyFileSync(CREDENTIALS_FILE, corruptCopy);
+      const corruptCopy = `${mainFile}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(mainFile, corruptCopy);
     } catch {}
   }
 
-  const backupParsed = parseCredentialsFile(CREDENTIALS_BACKUP_FILE);
+  const backupParsed = parseAuthStoreFile(backupFile, requirePassword);
   if (backupParsed) {
     try {
-      atomicWriteJsonFile(CREDENTIALS_FILE, backupParsed);
-      console.warn('Restored credentials.json from credentials.backup.json');
+      atomicWriteJsonFile(mainFile, backupParsed);
+      console.warn(`Restored ${path.basename(mainFile)} from ${path.basename(backupFile)}`);
     } catch (err) {
-      console.warn('Could not restore credentials.json from backup:', (err as Error).message);
+      console.warn(`Could not restore ${label} from backup:`, (err as Error).message);
     }
     return backupParsed;
   }
@@ -589,55 +626,107 @@ function loadCredentialsStore(): PersistedCredentialsStore {
     users: {}
   };
   try {
-    atomicWriteJsonFile(CREDENTIALS_FILE, emptyStore);
-    atomicWriteJsonFile(CREDENTIALS_BACKUP_FILE, emptyStore);
+    atomicWriteJsonFile(mainFile, emptyStore);
+    atomicWriteJsonFile(backupFile, emptyStore);
   } catch (err) {
-    console.warn('Could not initialize credentials store:', (err as Error).message);
+    console.warn(`Could not initialize ${label} store:`, (err as Error).message);
   }
   return emptyStore;
 }
 
 const userStore: PersistedUserStore = loadUserStore();
 const accessStore: PersistedAccessStore = loadAccessStore();
-const credentialsStore: PersistedCredentialsStore = loadCredentialsStore();
+
+const credentialsStore: PersistedCredentialsStore = loadAuthStoreBucket(
+  'credentials',
+  CREDENTIALS_FILE,
+  CREDENTIALS_BACKUP_FILE,
+  true
+);
+const phonePasswordStore: PersistedCredentialsStore = loadAuthStoreBucket(
+  'phone_password',
+  PHONE_PASSWORD_FILE,
+  PHONE_PASSWORD_BACKUP_FILE,
+  true
+);
+const otpUsersStore: PersistedCredentialsStore = loadAuthStoreBucket(
+  'otp_users',
+  OTP_USERS_FILE,
+  OTP_USERS_BACKUP_FILE,
+  false
+);
+
+const AUTH_STORE_BUCKETS: Record<AuthStoreKind, AuthStoreBucketConfig> = {
+  credentials: {
+    kind: 'credentials',
+    label: 'credentials',
+    mainFile: CREDENTIALS_FILE,
+    backupFile: CREDENTIALS_BACKUP_FILE,
+    requirePassword: true,
+    store: credentialsStore
+  },
+  phone_password: {
+    kind: 'phone_password',
+    label: 'phone_password',
+    mainFile: PHONE_PASSWORD_FILE,
+    backupFile: PHONE_PASSWORD_BACKUP_FILE,
+    requirePassword: true,
+    store: phonePasswordStore
+  },
+  otp_users: {
+    kind: 'otp_users',
+    label: 'otp_users',
+    mainFile: OTP_USERS_FILE,
+    backupFile: OTP_USERS_BACKUP_FILE,
+    requirePassword: false,
+    store: otpUsersStore
+  }
+};
+
+const ALL_AUTH_BUCKETS: AuthStoreBucketConfig[] = [
+  AUTH_STORE_BUCKETS.credentials,
+  AUTH_STORE_BUCKETS.phone_password,
+  AUTH_STORE_BUCKETS.otp_users
+];
+
 const credBootstrapCooldown = new Map<string, number>();
 
-function recoverCredentialsIfCorrupted(): void {
-  const mainParsed = parseCredentialsFile(CREDENTIALS_FILE);
+function recoverAuthBucketIfCorrupted(bucket: AuthStoreBucketConfig): void {
+  const mainParsed = parseAuthStoreFile(bucket.mainFile, bucket.requirePassword);
   if (mainParsed) {
-    const backupParsed = parseCredentialsFile(CREDENTIALS_BACKUP_FILE);
+    const backupParsed = parseAuthStoreFile(bucket.backupFile, bucket.requirePassword);
     if (!backupParsed) {
       try {
-        atomicWriteJsonFile(CREDENTIALS_BACKUP_FILE, mainParsed);
+        atomicWriteJsonFile(bucket.backupFile, mainParsed);
       } catch {}
     }
     return;
   }
 
-  if (fs.existsSync(CREDENTIALS_FILE)) {
+  if (fs.existsSync(bucket.mainFile)) {
     try {
-      const corruptCopy = `${CREDENTIALS_FILE}.corrupt.${Date.now()}.bak`;
-      fs.copyFileSync(CREDENTIALS_FILE, corruptCopy);
+      const corruptCopy = `${bucket.mainFile}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(bucket.mainFile, corruptCopy);
     } catch {}
   }
 
-  const backupParsed = parseCredentialsFile(CREDENTIALS_BACKUP_FILE);
+  const backupParsed = parseAuthStoreFile(bucket.backupFile, bucket.requirePassword);
   if (backupParsed) {
-    credentialsStore.version = backupParsed.version;
-    credentialsStore.updatedAt = backupParsed.updatedAt;
-    credentialsStore.users = backupParsed.users;
+    bucket.store.version = backupParsed.version;
+    bucket.store.updatedAt = backupParsed.updatedAt;
+    bucket.store.users = backupParsed.users;
     try {
-      atomicWriteJsonFile(CREDENTIALS_FILE, credentialsStore);
-      console.warn('Recovered corrupted credentials.json from credentials.backup.json');
+      atomicWriteJsonFile(bucket.mainFile, bucket.store);
+      console.warn(`Recovered corrupted ${path.basename(bucket.mainFile)} from ${path.basename(bucket.backupFile)}`);
     } catch (err) {
-      console.warn('Could not write recovered credentials.json:', (err as Error).message);
+      console.warn(`Could not write recovered ${path.basename(bucket.mainFile)}:`, (err as Error).message);
     }
     return;
   }
 
   try {
-    atomicWriteJsonFile(CREDENTIALS_FILE, credentialsStore);
-    atomicWriteJsonFile(CREDENTIALS_BACKUP_FILE, credentialsStore);
+    atomicWriteJsonFile(bucket.mainFile, bucket.store);
+    atomicWriteJsonFile(bucket.backupFile, bucket.store);
   } catch {}
 }
 
@@ -657,13 +746,13 @@ function saveAccessStore() {
   }
 }
 
-function saveCredentialsStore() {
+function saveAuthBucket(bucket: AuthStoreBucketConfig) {
   try {
-    credentialsStore.updatedAt = new Date().toISOString();
-    atomicWriteJsonFile(CREDENTIALS_FILE, credentialsStore);
-    atomicWriteJsonFile(CREDENTIALS_BACKUP_FILE, credentialsStore);
+    bucket.store.updatedAt = new Date().toISOString();
+    atomicWriteJsonFile(bucket.mainFile, bucket.store);
+    atomicWriteJsonFile(bucket.backupFile, bucket.store);
   } catch (err) {
-    console.warn('Could not persist credentials store:', (err as Error).message);
+    console.warn(`Could not persist ${bucket.label} store:`, (err as Error).message);
   }
 }
 
@@ -893,18 +982,20 @@ function getPersistedUnlockedBatches(): NormalizedBatch[] {
     .map((entry) => entry.batch)
     .filter((b): b is NormalizedBatch => Boolean(b && b.id && b.title));
   const fromAccounts = Object.values(userStore.accounts).flatMap((acc) => acc.syncedBatches || []);
-  const fromCredentials: NormalizedBatch[] = Object.values(credentialsStore.users).flatMap((cred) =>
-    (cred.unlockedBatches || [])
-      .filter((b) => Boolean(b && b.id && b.title))
-      .map((b) => ({
-        id: String(b.id),
-        title: String(b.title),
-        thumbnail: unwrapImgProxy(b.thumbnail || ''),
-        ...(b.category ? { category: b.category } : {}),
-        ...(b.slug ? { slug: b.slug } : {})
-      }))
+  const fromAuthStores: NormalizedBatch[] = ALL_AUTH_BUCKETS.flatMap((bucket) =>
+    Object.values(bucket.store.users).flatMap((rec) =>
+      (rec.unlockedBatches || [])
+        .filter((b) => Boolean(b && b.id && b.title))
+        .map((b) => ({
+          id: String(b.id),
+          title: String(b.title),
+          thumbnail: unwrapImgProxy(b.thumbnail || ''),
+          ...(b.category ? { category: b.category } : {}),
+          ...(b.slug ? { slug: b.slug } : {})
+        }))
+    )
   );
-  return mergeBatches(fromAccess, fromAccounts, fromCredentials).map((b) => ({
+  return mergeBatches(fromAccess, fromAccounts, fromAuthStores).map((b) => ({
     ...b,
     thumbnail: unwrapImgProxy(b.thumbnail)
   }));
@@ -1167,63 +1258,121 @@ function mergeCredentialBatches(
   return Array.from(map.values());
 }
 
-function findCredentialRecordKey(params: {
-  id?: string;
-  loginId?: string;
-  accountKey?: string;
-}): string | null {
+function findRecordKeyInStore(
+  store: PersistedCredentialsStore,
+  params: {
+    id?: string;
+    loginId?: string;
+    phone?: string;
+    accountKey?: string;
+  }
+): string | null {
   const cleanId = String(params.id || '').trim();
   const cleanIdLower = cleanId.toLowerCase();
   const cleanLoginLower = String(params.loginId || '').trim().toLowerCase();
+  const cleanPhone = normalizePhoneNumber(params.phone);
   const cleanAccKey = String(params.accountKey || '').trim();
 
-  if (cleanId && isSafeRecordKey(cleanId) && Object.hasOwn(credentialsStore.users, cleanId)) {
+  if (cleanId && isSafeRecordKey(cleanId) && Object.hasOwn(store.users, cleanId)) {
     return cleanId;
   }
+  if (cleanPhone && isSafeRecordKey(cleanPhone) && Object.hasOwn(store.users, cleanPhone)) {
+    return cleanPhone;
+  }
 
-  for (const key of Object.keys(credentialsStore.users)) {
-    if (!isSafeRecordKey(key) || !Object.hasOwn(credentialsStore.users, key)) continue;
-    const rec = credentialsStore.users[key];
+  for (const key of Object.keys(store.users)) {
+    if (!isSafeRecordKey(key) || !Object.hasOwn(store.users, key)) continue;
+    const rec = store.users[key];
     if (!rec) continue;
     const recIdLower = String(rec.id || key).trim().toLowerCase();
     const recLoginLower = String(rec.loginId || '').trim().toLowerCase();
-    const recAccKey = String(rec.accountKey || getAccountKey(rec.id, undefined, rec.loginId)).trim();
+    const recPhone = normalizePhoneNumber(rec.phone);
+    const recAccKey = String(
+      rec.accountKey || getAccountKey(rec.id, recPhone || undefined, recLoginLower || undefined)
+    ).trim();
 
     if (cleanIdLower && (recIdLower === cleanIdLower || recLoginLower === cleanIdLower)) return key;
     if (cleanLoginLower && (recLoginLower === cleanLoginLower || recIdLower === cleanLoginLower)) return key;
+    if (cleanPhone && (recPhone === cleanPhone || recIdLower === cleanPhone || recLoginLower === cleanPhone)) {
+      return key;
+    }
     if (cleanAccKey && recAccKey === cleanAccKey) return key;
   }
 
   return null;
 }
 
-function upsertCredentialRecord(params: {
-  id: string;
-  loginId: string;
-  accountKey: string;
-  password: string;
-  unlockedBatchIds?: Array<string | number>;
-  unlockedBatches?: NormalizedBatch[];
-}): CredentialUserRecord | null {
-  recoverCredentialsIfCorrupted();
+function collectUnlockedFromAllAuthStores(params: {
+  id?: string;
+  loginId?: string;
+  phone?: string;
+  accountKey?: string;
+}): { batchIds: string[]; batches: NormalizedBatch[] } {
+  const batchIds: string[] = [];
+  const batches: NormalizedBatch[] = [];
 
-  const cleanId = String(params.id || params.loginId || '').trim();
-  const cleanLoginId = String(params.loginId || cleanId).trim();
-  const cleanAccountKey = String(params.accountKey || getAccountKey(cleanId, undefined, cleanLoginId)).trim();
-  const cleanPassword = typeof params.password === 'string' ? params.password : '';
-  if (!cleanId || !cleanPassword || !isSafeRecordKey(cleanId)) {
-    return null;
+  for (const bucket of ALL_AUTH_BUCKETS) {
+    recoverAuthBucketIfCorrupted(bucket);
+    const key = findRecordKeyInStore(bucket.store, params);
+    if (!key || !Object.hasOwn(bucket.store.users, key)) continue;
+    const rec = bucket.store.users[key];
+    for (const bid of rec.unlockedBatchIds || []) {
+      const s = String(bid || '').trim();
+      if (s) batchIds.push(s);
+    }
+    for (const b of rec.unlockedBatches || []) {
+      if (b && b.id && b.title) {
+        batches.push({
+          id: String(b.id),
+          title: String(b.title),
+          thumbnail: unwrapImgProxy(b.thumbnail || ''),
+          ...(b.category ? { category: b.category } : {}),
+          ...(b.slug ? { slug: b.slug } : {})
+        });
+      }
+    }
   }
 
+  return { batchIds: mergeUniqueIds(batchIds), batches: mergeBatches(batches) };
+}
+
+function upsertAuthStoreRecord(
+  kind: AuthStoreKind,
+  params: {
+    id?: string;
+    loginId?: string;
+    phone?: string;
+    accountKey?: string;
+    password?: string;
+    unlockedBatchIds?: Array<string | number>;
+    unlockedBatches?: NormalizedBatch[];
+  }
+): CredentialUserRecord | null {
+  const bucket = AUTH_STORE_BUCKETS[kind];
+  recoverAuthBucketIfCorrupted(bucket);
+
+  const cleanPhone = normalizePhoneNumber(params.phone || (params.loginId && !params.loginId.includes('@') ? params.loginId : ''));
+  const cleanLoginId = String(params.loginId || '').trim();
+  const cleanId = String(params.id || cleanLoginId || cleanPhone || '').trim();
+  const cleanAccountKey = String(
+    params.accountKey || getAccountKey(cleanId, cleanPhone || undefined, cleanLoginId || undefined)
+  ).trim();
+  const cleanPassword = typeof params.password === 'string' ? params.password : '';
+
+  if (!cleanId || !isSafeRecordKey(cleanId)) return null;
+  if (bucket.requirePassword && !cleanPassword) return null;
+
   const nowIso = new Date().toISOString();
-  const existingKey = findCredentialRecordKey({
+  const existingKey = findRecordKeyInStore(bucket.store, {
     id: cleanId,
-    loginId: cleanLoginId,
+    loginId: cleanLoginId || undefined,
+    phone: cleanPhone || undefined,
     accountKey: cleanAccountKey
   });
-  const existing = existingKey && Object.hasOwn(credentialsStore.users, existingKey)
-    ? credentialsStore.users[existingKey]
-    : undefined;
+  const existing =
+    existingKey && Object.hasOwn(bucket.store.users, existingKey)
+      ? bucket.store.users[existingKey]
+      : undefined;
 
   const accessBatchList: NormalizedBatch[] = [];
   for (const [cid, entry] of Object.entries(accessStore.unlockedCourses)) {
@@ -1256,42 +1405,33 @@ function upsertCredentialRecord(params: {
 
   const nextRecord: CredentialUserRecord = {
     id: cleanId,
-    loginId: cleanLoginId,
+    ...(cleanLoginId ? { loginId: cleanLoginId } : existing?.loginId ? { loginId: existing.loginId } : {}),
+    ...(cleanPhone ? { phone: cleanPhone } : existing?.phone ? { phone: existing.phone } : {}),
     accountKey: cleanAccountKey,
-    password: cleanPassword,
+    ...(bucket.requirePassword ? { password: cleanPassword } : {}),
     unlockedBatchIds: nextBatchIds,
     unlockedBatches: nextBatches,
     createdAt: existing?.createdAt || nowIso,
     updatedAt: nowIso
   };
 
-  if (existingKey && existingKey !== canonicalKey && Object.hasOwn(credentialsStore.users, existingKey)) {
-    delete credentialsStore.users[existingKey];
+  if (existingKey && existingKey !== canonicalKey && Object.hasOwn(bucket.store.users, existingKey)) {
+    delete bucket.store.users[existingKey];
   }
-  credentialsStore.users[canonicalKey] = nextRecord;
-  saveCredentialsStore();
+  bucket.store.users[canonicalKey] = nextRecord;
+  saveAuthBucket(bucket);
   return nextRecord;
 }
 
-function syncUnlockedBatchesToCredentials(params: {
+function syncUnlockedBatchesToAuthStores(params: {
   accountKey?: string;
   userId?: string;
   loginId?: string;
+  phone?: string;
   courseIds?: Array<string | number>;
   batches?: NormalizedBatch[];
 }): boolean {
-  recoverCredentialsIfCorrupted();
-
-  const key = findCredentialRecordKey({
-    id: params.userId,
-    loginId: params.loginId,
-    accountKey: params.accountKey
-  });
-  if (!key || !Object.hasOwn(credentialsStore.users, key)) {
-    return false;
-  }
-
-  const rec = credentialsStore.users[key];
+  let anyUpdated = false;
   const nowIso = new Date().toISOString();
   const incomingBatches = (params.batches || [])
     .map((b) => normalizeStoredBatch(b))
@@ -1301,21 +1441,39 @@ function syncUnlockedBatchesToCredentials(params: {
     incomingBatches.map((b) => b.id)
   );
 
-  const nextIds = mergeUniqueIds(rec.unlockedBatchIds, incomingIds);
-  const prevBatchJson = JSON.stringify(rec.unlockedBatches || []);
-  const nextBatches = mergeCredentialBatches(rec.unlockedBatches, incomingBatches, nowIso);
-  const idsChanged = nextIds.length !== (rec.unlockedBatchIds || []).length;
-  const batchesChanged = JSON.stringify(nextBatches) !== prevBatchJson;
+  const linkedAccount = params.accountKey ? userStore.accounts[params.accountKey] : undefined;
+  const effectivePhone = params.phone || linkedAccount?.mobile;
+  const effectiveUserId = params.userId || linkedAccount?.userId;
+  const effectiveLoginId = params.loginId || linkedAccount?.email;
 
-  if (!idsChanged && !batchesChanged) {
-    return false;
+  for (const bucket of ALL_AUTH_BUCKETS) {
+    recoverAuthBucketIfCorrupted(bucket);
+
+    const key = findRecordKeyInStore(bucket.store, {
+      id: effectiveUserId,
+      loginId: effectiveLoginId,
+      phone: effectivePhone,
+      accountKey: params.accountKey
+    });
+    if (!key || !Object.hasOwn(bucket.store.users, key)) continue;
+
+    const rec = bucket.store.users[key];
+    const nextIds = mergeUniqueIds(rec.unlockedBatchIds, incomingIds);
+    const prevBatchJson = JSON.stringify(rec.unlockedBatches || []);
+    const nextBatches = mergeCredentialBatches(rec.unlockedBatches, incomingBatches, nowIso);
+    const idsChanged = nextIds.length !== (rec.unlockedBatchIds || []).length;
+    const batchesChanged = JSON.stringify(nextBatches) !== prevBatchJson;
+
+    if (!idsChanged && !batchesChanged) continue;
+
+    rec.unlockedBatchIds = nextIds;
+    rec.unlockedBatches = nextBatches;
+    rec.updatedAt = nowIso;
+    saveAuthBucket(bucket);
+    anyUpdated = true;
   }
 
-  rec.unlockedBatchIds = nextIds;
-  rec.unlockedBatches = nextBatches;
-  rec.updatedAt = nowIso;
-  saveCredentialsStore();
-  return true;
+  return anyUpdated;
 }
 
 function recordUnlockedCourses(params: {
@@ -1386,7 +1544,7 @@ function recordUnlockedCourses(params: {
   }
 
   if (!skipCredentialSync && accountKey && allIds.length > 0) {
-    syncUnlockedBatchesToCredentials({
+    syncUnlockedBatchesToAuthStores({
       accountKey,
       courseIds: allIds,
       batches: Array.from(batchMap.values())
@@ -1429,7 +1587,7 @@ function linkCourseParent(childCourseId: string, parentCourseId: string, persist
     }
 
     for (const accKey of parentUnlock.accountKeys || []) {
-      syncUnlockedBatchesToCredentials({
+      syncUnlockedBatchesToAuthStores({
         accountKey: accKey,
         courseIds: [childId]
       });
@@ -1459,10 +1617,12 @@ function getAllUnlockedCourseIds(): string[] {
       if (s) ids.push(s);
     }
   }
-  for (const cred of Object.values(credentialsStore.users)) {
-    for (const cid of cred.unlockedBatchIds || []) {
-      const s = String(cid || '').trim();
-      if (s && !accessStore.courseParents[s]) ids.push(s);
+  for (const bucket of ALL_AUTH_BUCKETS) {
+    for (const rec of Object.values(bucket.store.users)) {
+      for (const cid of rec.unlockedBatchIds || []) {
+        const s = String(cid || '').trim();
+        if (s && !accessStore.courseParents[s]) ids.push(s);
+      }
     }
   }
   return mergeUniqueIds(ids);
@@ -1472,32 +1632,35 @@ function reconcileAccessStoreOnStartup() {
   let changed = false;
   let userChanged = false;
 
-  // Hydrate accessStore from credentials.json (enables clean redeploy/new-host migration with only credentials.json)
-  for (const cred of Object.values(credentialsStore.users)) {
-    const credAccKey = cred.accountKey || getAccountKey(cred.id, undefined, cred.loginId);
-    const hydratedBatches: NormalizedBatch[] = (cred.unlockedBatches || [])
-      .filter((b) => Boolean(b && b.id && b.title))
-      .map((b) => ({
-        id: String(b.id),
-        title: String(b.title),
-        thumbnail: unwrapImgProxy(b.thumbnail || ''),
-        ...(b.category ? { category: b.category } : {}),
-        ...(b.slug ? { slug: b.slug } : {})
-      }));
-    const courseIds = mergeUniqueIds(
-      cred.unlockedBatchIds,
-      hydratedBatches.map((b) => b.id)
-    );
-    if (
-      recordUnlockedCourses({
-        courseIds,
-        batches: hydratedBatches,
-        accountKey: credAccKey,
-        persist: false,
-        skipCredentialSync: true
-      })
-    ) {
-      changed = true;
+  // Hydrate accessStore from all three auth stores (enables redeploy/new-host migration with RWA_DATA_DIR alone)
+  for (const bucket of ALL_AUTH_BUCKETS) {
+    for (const rec of Object.values(bucket.store.users)) {
+      const recAccKey =
+        rec.accountKey || getAccountKey(rec.id, rec.phone || undefined, rec.loginId || undefined);
+      const hydratedBatches: NormalizedBatch[] = (rec.unlockedBatches || [])
+        .filter((b) => Boolean(b && b.id && b.title))
+        .map((b) => ({
+          id: String(b.id),
+          title: String(b.title),
+          thumbnail: unwrapImgProxy(b.thumbnail || ''),
+          ...(b.category ? { category: b.category } : {}),
+          ...(b.slug ? { slug: b.slug } : {})
+        }));
+      const courseIds = mergeUniqueIds(
+        rec.unlockedBatchIds,
+        hydratedBatches.map((b) => b.id)
+      );
+      if (
+        recordUnlockedCourses({
+          courseIds,
+          batches: hydratedBatches,
+          accountKey: recAccKey,
+          persist: false,
+          skipCredentialSync: true
+        })
+      ) {
+        changed = true;
+      }
     }
   }
 
@@ -1703,18 +1866,29 @@ async function ensureAccountFromCredentials(accountKey: string): Promise<UserAcc
     return existing;
   }
 
-  const credKey = findCredentialRecordKey({ accountKey });
-  if (!credKey || !Object.hasOwn(credentialsStore.users, credKey)) {
+  // Search password-backed stores (credentials.json & phone_password.json)
+  let matchedRecord: CredentialUserRecord | undefined;
+  for (const kind of ['credentials', 'phone_password'] as const) {
+    const bucket = AUTH_STORE_BUCKETS[kind];
+    recoverAuthBucketIfCorrupted(bucket);
+    const key = findRecordKeyInStore(bucket.store, { accountKey });
+    if (key && Object.hasOwn(bucket.store.users, key) && bucket.store.users[key].password) {
+      matchedRecord = bucket.store.users[key];
+      break;
+    }
+  }
+  if (!matchedRecord || !matchedRecord.password) {
     return null;
   }
 
-  const cred = credentialsStore.users[credKey];
-  const loginIdentifier = String(cred.loginId || cred.id || '').trim();
-  if (!loginIdentifier || !cred.password) {
+  const loginIdentifier = String(
+    matchedRecord.loginId || matchedRecord.phone || matchedRecord.id || ''
+  ).trim();
+  if (!loginIdentifier) {
     return null;
   }
 
-  const cooldownKey = `${cred.id}:${cred.password}`;
+  const cooldownKey = `${matchedRecord.id}:${matchedRecord.password}`;
   const lastAttempt = credBootstrapCooldown.get(cooldownKey) || 0;
   if (Date.now() - lastAttempt < 5 * 60 * 1000) {
     return null;
@@ -1746,7 +1920,7 @@ async function ensureAccountFromCredentials(accountKey: string): Promise<UserAcc
       };
     }>(authEndpoint, {
       method: 'POST',
-      body: { identifier: loginIdentifier, password: cred.password },
+      body: { identifier: loginIdentifier, password: matchedRecord.password },
       deviceId
     });
 
@@ -1756,7 +1930,7 @@ async function ensureAccountFromCredentials(accountKey: string): Promise<UserAcc
     }
 
     const nowIso = new Date().toISOString();
-    const restoredBatches: NormalizedBatch[] = (cred.unlockedBatches || [])
+    const restoredBatches: NormalizedBatch[] = (matchedRecord.unlockedBatches || [])
       .filter((b) => Boolean(b && b.id && b.title))
       .map((b) => ({
         id: String(b.id),
@@ -1766,19 +1940,19 @@ async function ensureAccountFromCredentials(accountKey: string): Promise<UserAcc
         ...(b.slug ? { slug: b.slug } : {})
       }));
 
-    const resolvedAccKey = cred.accountKey || accountKey;
+    const resolvedAccKey = matchedRecord.accountKey || accountKey;
     const bootstrapped: UserAccountRecord = {
       accountKey: resolvedAccKey,
-      userId: cred.id,
-      mobile: '',
+      userId: matchedRecord.id,
+      mobile: matchedRecord.phone || '',
       email: loginIdentifier.includes('@') ? loginIdentifier.toLowerCase() : '',
-      firstName: authSession.user?.name || cred.loginId || 'Student',
+      firstName: authSession.user?.name || matchedRecord.loginId || matchedRecord.phone || 'Student',
       token: authSession.accessToken,
       refreshToken: authSession.refreshToken,
       accessTokenExpiresAt: authSession.accessTokenExpiresAt,
       deviceId,
-      enrolledIds: mergeUniqueIds(existing?.enrolledIds, cred.unlockedBatchIds),
-      verifiedCourseIds: mergeUniqueIds(existing?.verifiedCourseIds, cred.unlockedBatchIds),
+      enrolledIds: mergeUniqueIds(existing?.enrolledIds, matchedRecord.unlockedBatchIds),
+      verifiedCourseIds: mergeUniqueIds(existing?.verifiedCourseIds, matchedRecord.unlockedBatchIds),
       syncedBatches: mergeBatches(existing?.syncedBatches, restoredBatches),
       updatedAt: nowIso
     };
@@ -1881,18 +2055,21 @@ async function resolveCourseAccessContext(
     }
   }
 
-  // 3b. Credential-only records (e.g. fresh host with only credentials.json) matching cid / parentCourseId
+  // 3b. Persisted records across all three auth stores matching cid / parentCourseId
   let hasCredUnlock = false;
-  for (const cred of Object.values(credentialsStore.users)) {
-    const credIds = cred.unlockedBatchIds || [];
-    const matchesCred = credIds.includes(cid) || (parentCourseId ? credIds.includes(parentCourseId) : false);
-    if (matchesCred) {
-      hasCredUnlock = true;
-      const credAccKey = cred.accountKey || getAccountKey(cred.id, undefined, cred.loginId);
-      if (!addedKeys.has(credAccKey)) {
-        const acc = userStore.accounts[credAccKey] || (await ensureAccountFromCredentials(credAccKey));
-        if (acc) {
-          await addCandidateFromAccount(acc, ownerCandidates, session?.accountKey === credAccKey);
+  for (const bucket of ALL_AUTH_BUCKETS) {
+    for (const rec of Object.values(bucket.store.users)) {
+      const recIds = rec.unlockedBatchIds || [];
+      const matchesRec = recIds.includes(cid) || (parentCourseId ? recIds.includes(parentCourseId) : false);
+      if (matchesRec) {
+        hasCredUnlock = true;
+        const recAccKey =
+          rec.accountKey || getAccountKey(rec.id, rec.phone || undefined, rec.loginId || undefined);
+        if (!addedKeys.has(recAccKey)) {
+          const acc = userStore.accounts[recAccKey] || (await ensureAccountFromCredentials(recAccKey));
+          if (acc) {
+            await addCandidateFromAccount(acc, ownerCandidates, session?.accountKey === recAccKey);
+          }
         }
       }
     }
@@ -2514,30 +2691,18 @@ async function createLoggedInRwaSession(params: {
   const accountKey = getAccountKey(resolvedUserId, resolvedMobile, resolvedEmail);
   const existingAccount = userStore.accounts[accountKey];
 
-  // Merge any previously saved ID-linked unlocked batches from credentials.json (even across password changes or host migrations)
-  const existingCredKey = findCredentialRecordKey({
+  // Merge any previously saved identifier-linked unlocked batches from all three auth stores
+  const priorStored = collectUnlockedFromAllAuthStores({
     id: resolvedUserId,
     loginId: credentialAuth?.loginId || identifier || resolvedEmail,
+    phone: resolvedMobile || (identifier && !identifier.includes('@') ? identifier : undefined),
     accountKey
   });
-  const existingCred =
-    existingCredKey && Object.hasOwn(credentialsStore.users, existingCredKey)
-      ? credentialsStore.users[existingCredKey]
-      : undefined;
-  const credBatches: NormalizedBatch[] = (existingCred?.unlockedBatches || [])
-    .filter((b) => Boolean(b && b.id && b.title))
-    .map((b) => ({
-      id: String(b.id),
-      title: String(b.title),
-      thumbnail: unwrapImgProxy(b.thumbnail || ''),
-      ...(b.category ? { category: b.category } : {}),
-      ...(b.slug ? { slug: b.slug } : {})
-    }));
 
   const syncedBatchIds = accountData.userBatches.map((b) => b.id);
   const verifiedCourseIds = mergeUniqueIds(
     existingAccount?.verifiedCourseIds,
-    existingCred?.unlockedBatchIds,
+    priorStored.batchIds,
     accountData.enrolledIds,
     syncedBatchIds
   );
@@ -2548,7 +2713,7 @@ async function createLoggedInRwaSession(params: {
   );
   const mergedSyncedBatches = mergeBatches(
     existingAccount?.syncedBatches,
-    credBatches,
+    priorStored.batches,
     accountData.userBatches
   );
 
@@ -2586,16 +2751,44 @@ async function createLoggedInRwaSession(params: {
   userStore.sessions[sessionId] = session;
   saveUserStore();
 
-  // Save to credentials.json ONLY for ID & password logins (never phone-number / OTP logins)
-  if (authMethod === 'password' && credentialAuth?.saveToCredentials && credentialAuth.password) {
-    upsertCredentialRecord({
-      id: resolvedUserId || credentialAuth.loginId,
-      loginId: credentialAuth.loginId,
-      accountKey,
-      password: credentialAuth.password,
-      unlockedBatchIds: verifiedCourseIds,
-      unlockedBatches: mergedSyncedBatches
-    });
+  // Persist user record to the matching auth store based on login type:
+  // 1) Email/ID + Password -> credentials.json
+  // 2) Phone Number + Password -> phone_password.json
+  // 3) OTP Login (Phone Number only, no password) -> otp_users.json
+  if (authMethod === 'password' && credentialAuth?.password) {
+    if (credentialAuth.saveToCredentials) {
+      upsertAuthStoreRecord('credentials', {
+        id: resolvedUserId || credentialAuth.loginId,
+        loginId: credentialAuth.loginId,
+        accountKey,
+        password: credentialAuth.password,
+        unlockedBatchIds: verifiedCourseIds,
+        unlockedBatches: mergedSyncedBatches
+      });
+    } else {
+      const phoneId = normalizePhoneNumber(credentialAuth.loginId) || resolvedMobile;
+      if (phoneId) {
+        upsertAuthStoreRecord('phone_password', {
+          id: resolvedUserId || phoneId,
+          phone: phoneId,
+          accountKey,
+          password: credentialAuth.password,
+          unlockedBatchIds: verifiedCourseIds,
+          unlockedBatches: mergedSyncedBatches
+        });
+      }
+    }
+  } else if (authMethod === 'otp') {
+    const otpPhone = resolvedMobile || normalizePhoneNumber(mobile || identifier);
+    if (otpPhone) {
+      upsertAuthStoreRecord('otp_users', {
+        id: resolvedUserId || otpPhone,
+        phone: otpPhone,
+        accountKey,
+        unlockedBatchIds: verifiedCourseIds,
+        unlockedBatches: mergedSyncedBatches
+      });
+    }
   }
 
   // Persist verified unlocked courses & owning account key independently of active client session
@@ -3100,10 +3293,11 @@ app.all('/api/user/sync', async (req: Request, res: Response) => {
         accountKey: account.accountKey
       });
     } else if (!replaceEnrolled && (incomingBatches.length > 0 || incomingEnrolled.length > 0)) {
-      syncUnlockedBatchesToCredentials({
+      syncUnlockedBatchesToAuthStores({
         accountKey: account.accountKey,
         userId: account.userId,
         loginId: account.email,
+        phone: account.mobile,
         courseIds: mergeUniqueIds(account.verifiedCourseIds),
         batches: account.syncedBatches
       });
