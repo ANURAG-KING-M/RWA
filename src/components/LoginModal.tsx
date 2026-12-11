@@ -386,7 +386,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
       <div className="absolute inset-0" onClick={onClose} />
       <div className="relative w-full max-w-md bg-[#0d0f15] border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl z-10 overflow-hidden">
         <button

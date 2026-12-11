@@ -1911,6 +1911,7 @@ function mapRwaLessonToContentItem(
     pdf_link: attachedPdfs[0]?.pdf_link || '',
     class_pdfs: attachedPdfs,
     live_status: isLive ? 1 : isUpcoming ? 2 : 0,
+    locked: Boolean(lesson.locked),
     files_count: lesson.pdfCount ?? attachedPdfs.length
   };
 }

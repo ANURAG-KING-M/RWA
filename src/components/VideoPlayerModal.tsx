@@ -14,7 +14,7 @@ import {
   FileText,
   Loader2,
   AlertCircle,
-  ExternalLink,
+  LogIn,
   ChevronLeft,
   ChevronRight,
   Tv
@@ -28,6 +28,7 @@ interface VideoPlayerModalProps {
   sessionId?: string;
   videoTitle?: string;
   onClose: () => void;
+  onOpenLogin?: () => void;
   onOpenPdf?: (url: string, title: string) => void;
   onNextVideo?: () => void;
   onPrevVideo?: () => void;
@@ -55,6 +56,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   sessionId,
   videoTitle,
   onClose,
+  onOpenLogin,
   onOpenPdf,
   onNextVideo,
   onPrevVideo,
@@ -67,6 +69,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [requiresAuth, setRequiresAuth] = useState(false);
   const [videoData, setVideoData] = useState<VideoDetails | null>(null);
   const [selectedQualityUrl, setSelectedQualityUrl] = useState<string>('');
   const [playerMode, setPlayerMode] = useState<'native' | 'iframe'>('native');
@@ -91,6 +94,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     let isCancelled = false;
     setLoading(true);
     setError(null);
+    setRequiresAuth(false);
     setVideoData(null);
     setSelectedQualityUrl('');
     setPlayerMode('native');
@@ -111,10 +115,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         if (sessionId) headers['X-Session-Id'] = sessionId;
         const res = await fetch(`/api/video_details?${q.toString()}`, { headers });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data?.error || 'Failed to load lecture details from server');
-        }
         if (isCancelled) return;
+
+        if (!res.ok) {
+          setRequiresAuth(res.status === 401);
+          setError(data?.error || 'Failed to load lecture details from server');
+          return;
+        }
 
         if (data && (data.success || data.video_id || data.decoded_video_link || data.file_link)) {
           setVideoData(data);
@@ -126,12 +133,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             '';
           setSelectedQualityUrl(defaultUrl);
         } else {
-          throw new Error(data.error || 'Video stream could not be loaded');
+          setError(data?.error || 'Video stream could not be loaded');
         }
       } catch (err: unknown) {
         if (isCancelled) return;
         const e = err as Error;
-        console.error('Video error:', e);
         setError(e.message || 'Failed to play this lecture');
       } finally {
         if (!isCancelled) setLoading(false);
@@ -445,10 +451,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         )}
 
         {error && playerMode === 'native' && (
-          <div className="flex flex-col items-center gap-3 p-6 text-center max-w-md z-10 bg-white/5 border border-red-500/30 rounded-3xl">
-            <AlertCircle className="w-10 h-10 text-red-400" />
-            <p className="text-white font-bold">{error}</p>
-            {videoData?.player_url ? (
+          <div className="flex flex-col items-center gap-3 p-6 text-center max-w-md z-10 bg-white/5 border border-white/15 rounded-3xl">
+            <AlertCircle className={`w-10 h-10 ${requiresAuth ? 'text-amber-400' : 'text-red-400'}`} />
+            <p className="text-white font-bold text-sm sm:text-base">{error}</p>
+            {requiresAuth && onOpenLogin ? (
+              <button
+                onClick={onOpenLogin}
+                className="mt-1 px-5 py-2.5 bg-white hover:bg-zinc-100 text-[#07080c] rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg transition-colors"
+              >
+                <LogIn className="w-4 h-4" />
+                Sign In with Rojgar With Ankit
+              </button>
+            ) : videoData?.player_url ? (
               <button
                 onClick={() => setPlayerMode('iframe')}
                 className="mt-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg"
@@ -458,7 +472,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               </button>
             ) : (
               <p className="text-xs text-stone-400">
-                This stream is currently processing or offline. You can read the class notes or try another lecture.
+                Sign in with an enrolled Rojgar With Ankit account to unlock paid batch lectures, or browse Free Courses.
               </p>
             )}
           </div>

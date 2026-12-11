@@ -530,6 +530,7 @@ export default function App() {
             userId={session?.userId}
             sessionId={session?.sessionId}
             onBackToHome={handleBackToHome}
+            onOpenLogin={() => setShowLoginModal(true)}
             onPlayVideo={handlePlayVideo}
             onOpenPdf={(url, title) => setActivePdf({ url, title })}
           />
@@ -648,6 +649,7 @@ export default function App() {
           sessionId={session?.sessionId}
           videoTitle={activeVideo.item.Title || activeVideo.item.title}
           onClose={() => setActiveVideo(null)}
+          onOpenLogin={() => setShowLoginModal(true)}
           onOpenPdf={(url, title) => setActivePdf({ url, title })}
           onNextVideo={handleNextVideo}
           onPrevVideo={handlePrevVideo}

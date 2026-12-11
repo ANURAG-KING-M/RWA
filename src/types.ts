@@ -62,6 +62,7 @@ export interface ContentItem {
   sizeBytes?: number;
   course_id?: string;
   live_status?: number | string;
+  locked?: boolean;
   videos_count?: string | number;
   files_count?: string | number;
   tests_count?: string | number;
