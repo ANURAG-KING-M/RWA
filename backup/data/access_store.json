@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "unlockedCourses": {},
+  "courseParents": {},
+  "folderCache": {
+    "2052::-1": {
+      "courseId": "2052",
+      "parentId": "-1",
+      "unlocked": false,
+      "updatedAt": "2026-12-12T12:29:13.247Z",
+      "items": [
+        {
+          "id": "__SUB__:2052:2440",
+          "course_id": "2052",
+          "parent_id": "-1",
+          "Title": "Current Affairs (आदर्श सर )",
+          "title": "Current Affairs (आदर्श सर )",
+          "material_type": "FOLDER",
+          "type": "FOLDER",
+          "thumbnail": "/api/img_proxy?url=https%3A%2F%2Fmedia-legacy.rojgarwithankit.co.in%2Fdigital-courses%2Fmedia%2Fimages%2Fb9842db8b5ca61fb2076b1cd%2Fe6b7cae92894be2089b4c63c.bin",
+          "videos_count": 1,
+          "files_count": 0
+        }
+      ]
+    },
+    "2052::__SUB__:2052:2440": {
+      "courseId": "2052",
+      "parentId": "__SUB__:2052:2440",
+      "unlocked": false,
+      "updatedAt": "2026-12-12T12:29:15.146Z",
+      "items": [
+        {
+          "id": "__CHAP__:2052:2440:4884158",
+          "course_id": "2052",
+          "parent_id": "__SUB__:2052:2440",
+          "Title": "December Current Affairs 2026",
+          "title": "December Current Affairs 2026",
+          "material_type": "FOLDER",
+          "type": "FOLDER",
+          "videos_count": 1,
+          "files_count": 0
+        }
+      ]
+    },
+    "2052::__CHAP__:2052:2440:4884158": {
+      "courseId": "2052",
+      "parentId": "__CHAP__:2052:2440:4884158",
+      "unlocked": false,
+      "updatedAt": "2026-12-12T12:29:17.683Z",
+      "items": [
+        {
+          "id": "442286",
+          "course_id": "2052",
+          "parent_id": "__CHAP__:2052:2440:4884158",
+          "Title": "10 Dec Current Affairs 2026",
+          "title": "10 Dec Current Affairs 2026",
+          "material_type": "VIDEO",
+          "type": "VIDEO",
+          "thumbnail": "/api/img_proxy?url=https%3A%2F%2Fmedia-legacy.rojgarwithankit.co.in%2Fcourse-images%2F57c2e991-5007-4cf1-bde2-62ca77128d4b.jpg",
+          "duration": "",
+          "duration_in_secs": "0",
+          "event_date": "",
+          "pdf_link": "",
+          "class_pdfs": [],
+          "live_status": 0,
+          "locked": true,
+          "files_count": 2
+        }
+      ]
+    }
+  },
+  "extrasCache": {},
+  "streamCache": {}
+}

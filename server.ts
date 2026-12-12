@@ -5,6 +5,26 @@ import fs from 'fs';
 import crypto from 'crypto';
 import net from 'net';
 import { fileURLToPath } from 'url';
+import {
+  ONE_YEAR_MS,
+  toSafeFirestoreDocId,
+  probeFirestoreConnection,
+  saveUserToFirestore,
+  getUserFromFirestore,
+  savePinMappingToFirestore,
+  getPinMappingFromFirestore,
+  saveSessionToFirestore,
+  getSessionFromFirestore,
+  deleteSessionFromFirestore,
+  saveCourseCacheToFirestore,
+  getCourseCacheFromFirestore,
+  saveFolderCacheToFirestore,
+  getFolderCacheFromFirestore,
+  saveStreamCacheToFirestore,
+  getStreamCacheFromFirestore,
+  loadCourseHierarchyFromFirestore,
+  type FirestorePinRecord
+} from './firebasePersistence.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -254,6 +274,8 @@ const PHONE_PASSWORD_FILE = path.join(DATA_DIR, 'phone_password.json');
 const PHONE_PASSWORD_BACKUP_FILE = path.join(DATA_DIR, 'phone_password.backup.json');
 const OTP_USERS_FILE = path.join(DATA_DIR, 'otp_users.json');
 const OTP_USERS_BACKUP_FILE = path.join(DATA_DIR, 'otp_users.backup.json');
+const PIN_LOGINS_FILE = path.join(DATA_DIR, 'pin_logins.json');
+const PIN_LOGINS_BACKUP_FILE = path.join(DATA_DIR, 'pin_logins.backup.json');
 const CATALOG_CACHE_FILE = path.join(DATA_DIR, 'catalog_cache.json');
 const PUBLIC_BATCHES_FILE = path.join(__dirname, 'public', 'batches.json');
 const DIST_BATCHES_FILE = path.join(__dirname, 'dist', 'batches.json');
@@ -349,6 +371,7 @@ interface UserAccountRecord {
   mobile: string;
   email?: string;
   firstName: string;
+  username?: string;
   token: string;
   refreshToken?: string;
   accessTokenExpiresAt?: string;
@@ -356,6 +379,8 @@ interface UserAccountRecord {
   enrolledIds: string[];
   verifiedCourseIds?: string[];
   syncedBatches: NormalizedBatch[];
+  fullCacheCompletedAt?: string;
+  cachedCourseIds?: string[];
   updatedAt: string;
 }
 
@@ -366,16 +391,25 @@ interface SessionRecord {
   mobile: string;
   email?: string;
   firstName: string;
+  username?: string;
   token: string;
   refreshToken?: string;
   accessTokenExpiresAt?: string;
   deviceId: string;
   createdAt: string;
+  expiresAt?: string;
+  expiresAtMs?: number;
 }
 
 interface PersistedUserStore {
   accounts: Record<string, UserAccountRecord>;
   sessions: Record<string, SessionRecord>;
+}
+
+interface PersistedPinLoginsStore {
+  version: number;
+  updatedAt: string;
+  users: Record<string, FirestorePinRecord>;
 }
 
 interface PersistedUnlockedCourse {
@@ -743,6 +777,42 @@ function saveAccessStore() {
     atomicWriteJsonFile(ACCESS_STORE_FILE, accessStore);
   } catch (err) {
     console.warn('Could not persist access store:', (err as Error).message);
+  }
+}
+
+function loadPinLoginsStore(): PersistedPinLoginsStore {
+  const mainParsed = safeReadJsonFile<Partial<PersistedPinLoginsStore> | null>(PIN_LOGINS_FILE, null);
+  if (mainParsed && mainParsed.users && typeof mainParsed.users === 'object') {
+    return {
+      version: typeof mainParsed.version === 'number' ? mainParsed.version : 1,
+      updatedAt: String(mainParsed.updatedAt || new Date().toISOString()),
+      users: mainParsed.users
+    };
+  }
+  const backupParsed = safeReadJsonFile<Partial<PersistedPinLoginsStore> | null>(PIN_LOGINS_BACKUP_FILE, null);
+  if (backupParsed && backupParsed.users && typeof backupParsed.users === 'object') {
+    const recovered: PersistedPinLoginsStore = {
+      version: typeof backupParsed.version === 'number' ? backupParsed.version : 1,
+      updatedAt: String(backupParsed.updatedAt || new Date().toISOString()),
+      users: backupParsed.users
+    };
+    try {
+      atomicWriteJsonFile(PIN_LOGINS_FILE, recovered);
+    } catch {}
+    return recovered;
+  }
+  return { version: 1, updatedAt: new Date().toISOString(), users: {} };
+}
+
+const pinLoginsStore: PersistedPinLoginsStore = loadPinLoginsStore();
+
+function savePinLoginsStore() {
+  try {
+    pinLoginsStore.updatedAt = new Date().toISOString();
+    atomicWriteJsonFile(PIN_LOGINS_FILE, pinLoginsStore);
+    atomicWriteJsonFile(PIN_LOGINS_BACKUP_FILE, pinLoginsStore);
+  } catch (err) {
+    console.warn('Could not persist pin logins store:', (err as Error).message);
   }
 }
 
@@ -1187,29 +1257,178 @@ function normalizeRawCourseItems(raw: unknown): NormalizedBatch[] {
   return out;
 }
 
-function resolveSessionFromReq(req: Request): SessionRecord | null {
+function extractSessionIdFromReq(req: Request): string {
   const authHeader = String(req.headers.authorization || '').trim();
   const bearerSession = authHeader.toLowerCase().startsWith('bearer ')
     ? authHeader.slice(7).trim()
     : '';
-  const sessionId = String(
+  return String(
     req.headers['x-session-id'] ||
       bearerSession ||
       req.query.session_id ||
       (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
       ''
   ).trim();
+}
+
+function isSessionExpired(session: SessionRecord): boolean {
+  const expMs =
+    typeof session.expiresAtMs === 'number'
+      ? session.expiresAtMs
+      : session.expiresAt
+      ? Date.parse(session.expiresAt)
+      : session.createdAt
+      ? Date.parse(session.createdAt) + ONE_YEAR_MS
+      : NaN;
+  return Number.isFinite(expMs) && Date.now() > expMs;
+}
+
+function resolveSessionFromReq(req: Request): SessionRecord | null {
+  const sessionId = extractSessionIdFromReq(req);
   if (!sessionId) return null;
-  return userStore.sessions[sessionId] || null;
+  const local = userStore.sessions[sessionId];
+  if (!local) return null;
+  if (isSessionExpired(local)) {
+    delete userStore.sessions[sessionId];
+    saveUserStore();
+    void deleteSessionFromFirestore(sessionId);
+    return null;
+  }
+  return local;
+}
+
+async function hydrateAccountAndCachesFromFirestore(
+  accountKey: string,
+  fallback?: {
+    userId?: string;
+    mobile?: string;
+    email?: string;
+    firstName?: string;
+    username?: string;
+    token?: string;
+    refreshToken?: string;
+    accessTokenExpiresAt?: string;
+    deviceId?: string;
+  }
+): Promise<UserAccountRecord | null> {
+  const fsUser = await getUserFromFirestore(accountKey);
+  const existing = userStore.accounts[accountKey];
+  if (!fsUser && !existing && !fallback?.token) return null;
+
+  const syncedBatches = mergeBatches(
+    existing?.syncedBatches,
+    Array.isArray(fsUser?.syncedBatches) ? (fsUser.syncedBatches as unknown as NormalizedBatch[]) : []
+  );
+  const verifiedCourseIds = mergeUniqueIds(
+    existing?.verifiedCourseIds,
+    fsUser?.unlockedBatchIds,
+    syncedBatches.map((b) => b.id)
+  );
+  const enrolledIds = mergeUniqueIds(
+    existing?.enrolledIds,
+    fsUser?.enrolledIds,
+    verifiedCourseIds
+  );
+  const nowIso = new Date().toISOString();
+  const hydrated: UserAccountRecord = {
+    accountKey,
+    userId: existing?.userId || fsUser?.userId || fallback?.userId || '',
+    mobile: existing?.mobile || fsUser?.mobile || fallback?.mobile || '',
+    email: existing?.email || fsUser?.email || fallback?.email || '',
+    firstName: existing?.firstName || fsUser?.firstName || fallback?.firstName || 'Student',
+    username: fsUser?.username || existing?.username || fallback?.username,
+    token: fsUser?.accessToken || existing?.token || fallback?.token || '',
+    refreshToken: fsUser?.refreshToken || existing?.refreshToken || fallback?.refreshToken,
+    accessTokenExpiresAt:
+      fsUser?.accessTokenExpiresAt || existing?.accessTokenExpiresAt || fallback?.accessTokenExpiresAt,
+    deviceId: existing?.deviceId || fsUser?.deviceId || fallback?.deviceId || crypto.randomUUID(),
+    enrolledIds,
+    verifiedCourseIds,
+    syncedBatches,
+    fullCacheCompletedAt: existing?.fullCacheCompletedAt || fsUser?.fullCacheCompletedAt,
+    cachedCourseIds: mergeUniqueIds(existing?.cachedCourseIds, fsUser?.cachedCourseIds),
+    updatedAt: fsUser?.updatedAt || existing?.updatedAt || nowIso
+  };
+  userStore.accounts[accountKey] = hydrated;
+  saveUserStore();
+
+  if (verifiedCourseIds.length > 0 || syncedBatches.length > 0) {
+    recordUnlockedCourses({
+      courseIds: verifiedCourseIds,
+      batches: syncedBatches,
+      accountKey
+    });
+    if (syncedBatches.length > 0) {
+      upsertBatchesInPublicFile(syncedBatches);
+    }
+  }
+
+  return hydrated;
+}
+
+async function resolveSessionFromReqAsync(req: Request): Promise<SessionRecord | null> {
+  const local = resolveSessionFromReq(req);
+  if (local) return local;
+
+  const sessionId = extractSessionIdFromReq(req);
+  if (!sessionId) return null;
+
+  const fsSession = await getSessionFromFirestore(sessionId);
+  if (!fsSession) return null;
+
+  const account = await hydrateAccountAndCachesFromFirestore(fsSession.accountKey, {
+    userId: fsSession.userId,
+    mobile: fsSession.mobile,
+    email: fsSession.email,
+    firstName: fsSession.firstName,
+    username: fsSession.username,
+    token: fsSession.token,
+    refreshToken: fsSession.refreshToken,
+    accessTokenExpiresAt: fsSession.accessTokenExpiresAt,
+    deviceId: fsSession.deviceId
+  });
+
+  const restored: SessionRecord = {
+    sessionId: fsSession.sessionId,
+    accountKey: fsSession.accountKey,
+    userId: account?.userId || fsSession.userId,
+    mobile: account?.mobile || fsSession.mobile,
+    email: account?.email || fsSession.email || '',
+    firstName: account?.firstName || fsSession.firstName || 'Student',
+    username: account?.username || fsSession.username,
+    token: account?.token || fsSession.token,
+    refreshToken: account?.refreshToken || fsSession.refreshToken,
+    accessTokenExpiresAt: account?.accessTokenExpiresAt || fsSession.accessTokenExpiresAt,
+    deviceId: account?.deviceId || fsSession.deviceId || crypto.randomUUID(),
+    createdAt: fsSession.createdAt,
+    expiresAt: fsSession.expiresAt,
+    expiresAtMs: fsSession.expiresAtMs
+  };
+  userStore.sessions[sessionId] = restored;
+  saveUserStore();
+  return restored;
+}
+
+function findLinkedUsernameForAccount(accountKey: string, fallbackUsername?: string): string | undefined {
+  if (fallbackUsername) return fallbackUsername;
+  for (const rec of Object.values(pinLoginsStore.users)) {
+    if (rec.accountKey === accountKey && rec.username) {
+      return rec.username;
+    }
+  }
+  return userStore.accounts[accountKey]?.username;
 }
 
 function toClientSession(session: SessionRecord, syncedAt?: string) {
+  const resolvedUsername = findLinkedUsernameForAccount(session.accountKey, session.username);
   return {
     sessionId: session.sessionId,
     userId: session.userId,
     mobile: session.mobile,
     email: session.email || '',
     firstName: session.firstName,
+    ...(resolvedUsername ? { username: resolvedUsername } : {}),
+    ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     syncedAt: syncedAt || session.createdAt
   };
 }
@@ -1741,14 +1960,104 @@ async function rwaFetchJson<T = Record<string, unknown>>(
   return { ok: res.ok, status: res.status, data: parsed };
 }
 
+function extractJwtExpMs(token?: string): number {
+  const raw = String(token || '').trim();
+  const parts = raw.split('.');
+  if (parts.length !== 3) return NaN;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as { exp?: number };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {}
+  return NaN;
+}
+
+function resolveTokenExpiryIso(accessToken?: string, explicitExpiresAt?: string): string {
+  if (explicitExpiresAt) return explicitExpiresAt;
+  const jwtExpMs = extractJwtExpMs(accessToken);
+  if (Number.isFinite(jwtExpMs)) {
+    return new Date(jwtExpMs).toISOString();
+  }
+  return '';
+}
+
+function syncRefreshedTokensToFirestoreAndPinStore(account: UserAccountRecord) {
+  const resolvedExpIso = resolveTokenExpiryIso(account.token, account.accessTokenExpiresAt);
+  if (resolvedExpIso) account.accessTokenExpiresAt = resolvedExpIso;
+
+  let pinStoreChanged = false;
+  for (const [k, pinRec] of Object.entries(pinLoginsStore.users)) {
+    if (pinRec.accountKey === account.accountKey) {
+      pinLoginsStore.users[k] = {
+        ...pinRec,
+        accessToken: account.token,
+        refreshToken: account.refreshToken || pinRec.refreshToken || '',
+        accessTokenExpiresAt: account.accessTokenExpiresAt || pinRec.accessTokenExpiresAt || '',
+        unlockedBatchIds: account.verifiedCourseIds || pinRec.unlockedBatchIds || [],
+        syncedBatches: account.syncedBatches.map(toStoredBatchRecord),
+        updatedAt: account.updatedAt
+      };
+      pinStoreChanged = true;
+      void savePinMappingToFirestore(pinLoginsStore.users[k]!);
+    }
+  }
+  if (pinStoreChanged) savePinLoginsStore();
+
+  void saveUserToFirestore({
+    accountKey: account.accountKey,
+    userId: account.userId,
+    mobile: account.mobile,
+    email: account.email || '',
+    firstName: account.firstName,
+    username: account.username,
+    usernameLower: account.username ? account.username.toLowerCase() : undefined,
+    accessToken: account.token,
+    refreshToken: account.refreshToken || '',
+    accessTokenExpiresAt: account.accessTokenExpiresAt || '',
+    deviceId: account.deviceId || '',
+    unlockedBatchIds: account.verifiedCourseIds || [],
+    enrolledIds: account.enrolledIds || [],
+    syncedBatches: account.syncedBatches.map(toStoredBatchRecord),
+    fullCacheCompletedAt: account.fullCacheCompletedAt,
+    cachedCourseIds: account.cachedCourseIds,
+    updatedAt: account.updatedAt
+  });
+
+  for (const sess of Object.values(userStore.sessions)) {
+    if (sess.accountKey === account.accountKey) {
+      void saveSessionToFirestore({
+        sessionId: sess.sessionId,
+        accountDocId: toSafeFirestoreDocId(sess.accountKey),
+        accountKey: sess.accountKey,
+        userId: sess.userId,
+        mobile: sess.mobile,
+        email: sess.email || '',
+        firstName: sess.firstName,
+        username: sess.username,
+        token: sess.token,
+        refreshToken: sess.refreshToken || '',
+        accessTokenExpiresAt: sess.accessTokenExpiresAt || '',
+        deviceId: sess.deviceId,
+        createdAt: sess.createdAt,
+        expiresAt: sess.expiresAt || new Date(Date.now() + ONE_YEAR_MS).toISOString(),
+        expiresAtMs: sess.expiresAtMs || Date.now() + ONE_YEAR_MS,
+        updatedAt: account.updatedAt
+      });
+    }
+  }
+}
+
 async function ensureFreshAccountToken(
   account: UserAccountRecord,
-  forceRefresh = false
+  forceRefresh = false,
+  refreshWindowMs = 300_000
 ): Promise<UserAccountRecord> {
   if (!account.token && !account.refreshToken) return account;
-  const expMs = account.accessTokenExpiresAt ? Date.parse(account.accessTokenExpiresAt) : NaN;
+  const explicitExpMs = account.accessTokenExpiresAt ? Date.parse(account.accessTokenExpiresAt) : NaN;
+  const expMs = Number.isFinite(explicitExpMs) ? explicitExpMs : extractJwtExpMs(account.token);
   const needsRefresh =
-    forceRefresh || !account.token || (Number.isFinite(expMs) && expMs - Date.now() <= 90_000);
+    forceRefresh || !account.token || (Number.isFinite(expMs) && expMs - Date.now() <= refreshWindowMs);
 
   if (needsRefresh && account.refreshToken) {
     try {
@@ -1769,8 +2078,10 @@ async function ensureFreshAccountToken(
       if (refreshRes.ok && refreshRes.data) {
         const nextAccess = refreshRes.data.accessToken || refreshRes.data.session?.accessToken;
         const nextRefresh = refreshRes.data.refreshToken || refreshRes.data.session?.refreshToken;
-        const nextExp =
-          refreshRes.data.accessTokenExpiresAt || refreshRes.data.session?.accessTokenExpiresAt;
+        const nextExp = resolveTokenExpiryIso(
+          nextAccess,
+          refreshRes.data.accessTokenExpiresAt || refreshRes.data.session?.accessTokenExpiresAt
+        );
         if (nextAccess) {
           account.token = nextAccess;
           if (nextRefresh) account.refreshToken = nextRefresh;
@@ -1785,6 +2096,7 @@ async function ensureFreshAccountToken(
             }
           }
           saveUserStore();
+          syncRefreshedTokensToFirestoreAndPinStore(account);
         }
       }
     } catch {}
@@ -1807,9 +2119,13 @@ async function ensureFreshSessionToken(
     return session;
   }
 
-  if (!session.token) return session;
-  const expMs = session.accessTokenExpiresAt ? Date.parse(session.accessTokenExpiresAt) : NaN;
-  if ((forceRefresh || (Number.isFinite(expMs) && expMs - Date.now() <= 90_000)) && session.refreshToken) {
+  if (!session.token && !session.refreshToken) return session;
+  const explicitExpMs = session.accessTokenExpiresAt ? Date.parse(session.accessTokenExpiresAt) : NaN;
+  const expMs = Number.isFinite(explicitExpMs) ? explicitExpMs : extractJwtExpMs(session.token);
+  if (
+    (forceRefresh || !session.token || (Number.isFinite(expMs) && expMs - Date.now() <= 300_000)) &&
+    session.refreshToken
+  ) {
     try {
       const refreshRes = await rwaFetchJson<{
         accessToken?: string;
@@ -1828,19 +2144,50 @@ async function ensureFreshSessionToken(
       if (refreshRes.ok && refreshRes.data) {
         const nextAccess = refreshRes.data.accessToken || refreshRes.data.session?.accessToken;
         const nextRefresh = refreshRes.data.refreshToken || refreshRes.data.session?.refreshToken;
-        const nextExp =
-          refreshRes.data.accessTokenExpiresAt || refreshRes.data.session?.accessTokenExpiresAt;
+        const nextExp = resolveTokenExpiryIso(
+          nextAccess,
+          refreshRes.data.accessTokenExpiresAt || refreshRes.data.session?.accessTokenExpiresAt
+        );
         if (nextAccess) {
           session.token = nextAccess;
           if (nextRefresh) session.refreshToken = nextRefresh;
           if (nextExp) session.accessTokenExpiresAt = nextExp;
           saveUserStore();
+          void saveSessionToFirestore({
+            sessionId: session.sessionId,
+            accountDocId: toSafeFirestoreDocId(session.accountKey),
+            accountKey: session.accountKey,
+            userId: session.userId,
+            mobile: session.mobile,
+            email: session.email || '',
+            firstName: session.firstName,
+            username: session.username,
+            token: session.token,
+            refreshToken: session.refreshToken || '',
+            accessTokenExpiresAt: session.accessTokenExpiresAt || '',
+            deviceId: session.deviceId,
+            createdAt: session.createdAt,
+            expiresAt: session.expiresAt || new Date(Date.now() + ONE_YEAR_MS).toISOString(),
+            expiresAtMs: session.expiresAtMs || Date.now() + ONE_YEAR_MS,
+            updatedAt: new Date().toISOString()
+          });
         }
       }
     } catch {}
   }
   return session;
 }
+
+// Proactive background auto-refresh of upstream tokens before expiry (every 4 minutes)
+setInterval(() => {
+  void (async () => {
+    for (const acc of Object.values(userStore.accounts)) {
+      if (acc.refreshToken) {
+        await ensureFreshAccountToken(acc, false, 600_000);
+      }
+    }
+  })();
+}, 4 * 60 * 1000);
 
 interface AuthCandidate {
   accountKey: string;
@@ -2358,7 +2705,7 @@ async function rwaPaidCourseGet<T = Record<string, unknown>>(
 app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) => {
   const publicCacheKey = 'live_batches_public';
   const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-  const rawSession = resolveSessionFromReq(req);
+  const rawSession = await resolveSessionFromReqAsync(req);
   const session = rawSession ? await ensureFreshSessionToken(rawSession) : null;
 
   const fileMtime = getPublicBatchesMtime();
@@ -2600,6 +2947,457 @@ function extractRwaErrorMessage(data: unknown, fallback: string): string {
   return fallback;
 }
 
+const fullCourseCrawlInFlight = new Set<string>();
+
+async function warmSingleVideoStreamToCacheAndFirestore(params: {
+  courseId: string;
+  videoId: string;
+  title: string;
+  token: string;
+  deviceId: string;
+  isLiveClass?: boolean;
+}) {
+  const { courseId, videoId, title, token, deviceId, isLiveClass } = params;
+  if (!courseId || !videoId) return;
+  const existing = getPersistedStreamEntry(courseId, videoId);
+  if (existing && existing.decoded_video_link) {
+    void saveStreamCacheToFirestore(existing);
+    return;
+  }
+
+  try {
+    const primaryEndpoint = isLiveClass
+      ? `/web/live-classes/${encodeURIComponent(videoId)}/access`
+      : `/digital-courses/paid-courses/lessons/${encodeURIComponent(videoId)}/access`;
+    let accessRes = await rwaFetchJson<{
+      title?: string;
+      video?: {
+        provider?: string;
+        youtubeId?: string;
+        url?: string;
+        hlsUrl?: string;
+        playbackUrl?: string;
+        qualities?: Array<{ quality?: string; label?: string; url?: string }>;
+      };
+      pdfs?: Array<{ title?: string; url?: string } | string>;
+    }>(primaryEndpoint, { token, deviceId });
+
+    if (accessRes.status === 404) {
+      const altEndpoint = isLiveClass
+        ? `/digital-courses/paid-courses/lessons/${encodeURIComponent(videoId)}/access`
+        : `/web/live-classes/${encodeURIComponent(videoId)}/access`;
+      accessRes = await rwaFetchJson(altEndpoint, { token, deviceId });
+    }
+
+    if (!accessRes.ok || !accessRes.data) return;
+    const data = accessRes.data;
+    const resolvedTitle = String(data.title || title || 'Lecture').trim();
+    const resolvedPdfs: Array<{ id: string; title: string; pdf_link: string }> = Array.isArray(data.pdfs)
+      ? data.pdfs
+          .map((p, idx) => {
+            if (typeof p === 'string' && p.trim()) {
+              return {
+                id: `${videoId}_pdf_${idx}`,
+                title: `${resolvedTitle} - Notes${data.pdfs!.length > 1 ? ` ${idx + 1}` : ''}`,
+                pdf_link: p.trim()
+              };
+            }
+            if (p && typeof p === 'object' && p.url) {
+              return {
+                id: `${videoId}_pdf_${idx}`,
+                title: String(p.title || `${resolvedTitle} - Notes`),
+                pdf_link: String(p.url)
+              };
+            }
+            return null;
+          })
+          .filter((x): x is { id: string; title: string; pdf_link: string } => x !== null)
+      : [];
+
+    const firstPdf = resolvedPdfs[0]?.pdf_link || null;
+    if (data.video?.provider === 'youtube' && data.video.youtubeId) {
+      persistStreamEntry(
+        {
+          courseId,
+          videoId,
+          title: resolvedTitle,
+          decoded_video_link: data.video.youtubeId,
+          decoded_pdf_link: firstPdf,
+          class_pdfs: resolvedPdfs,
+          isLiveClass,
+          updatedAt: new Date().toISOString()
+        },
+        false
+      );
+      return;
+    }
+
+    const rawStreamUrl = String(
+      data.video?.url || data.video?.hlsUrl || data.video?.playbackUrl || ''
+    ).trim();
+    if (!rawStreamUrl) return;
+
+    const ytId = /youtube\.com|youtu\.be/i.test(rawStreamUrl) ? extractYoutubeId(rawStreamUrl) : '';
+    const qualities =
+      Array.isArray(data.video?.qualities) && data.video.qualities.length > 0
+        ? data.video.qualities
+            .filter((q) => q.url)
+            .map((q) => ({ quality: q.quality || q.label || 'Auto', url: q.url! }))
+        : [{ quality: 'Auto (HLS)', url: rawStreamUrl }];
+
+    persistStreamEntry(
+      {
+        courseId,
+        videoId,
+        title: resolvedTitle,
+        decoded_video_link: ytId || rawStreamUrl,
+        ...(!ytId ? { file_link: rawStreamUrl, qualities } : {}),
+        decoded_pdf_link: firstPdf,
+        class_pdfs: resolvedPdfs,
+        isLiveClass,
+        updatedAt: new Date().toISOString()
+      },
+      false
+    );
+  } catch {}
+}
+
+async function warmFullCourseDataToFirestore(
+  courseIds: string[],
+  accountKey: string,
+  batches: NormalizedBatch[] = []
+) {
+  if (!accountKey || fullCourseCrawlInFlight.has(accountKey)) return;
+  const account = userStore.accounts[accountKey];
+  if (!account || !account.token) return;
+
+  fullCourseCrawlInFlight.add(accountKey);
+  try {
+    const freshAccount = await ensureFreshAccountToken(account);
+    const token = freshAccount.token;
+    const deviceId = freshAccount.deviceId || crypto.randomUUID();
+    if (!token) return;
+
+    const batchById = new Map<string, NormalizedBatch>();
+    for (const b of [...batches, ...(freshAccount.syncedBatches || [])]) {
+      const norm = normalizeStoredBatch(b);
+      if (norm) batchById.set(norm.id, norm);
+    }
+
+    const queue: string[] = mergeUniqueIds(
+      courseIds,
+      Array.from(batchById.keys())
+    ).filter((id) => Boolean(id) && !id.startsWith('free_'));
+
+    const visitedCourses = new Set<string>();
+    const videosToWarm: Array<{
+      courseId: string;
+      videoId: string;
+      title: string;
+      isLiveClass?: boolean;
+    }> = [];
+
+    for (let i = 0; i < queue.length && i < 30; i++) {
+      const cid = queue[i]!;
+      if (!cid || visitedCourses.has(cid)) continue;
+      visitedCourses.add(cid);
+
+      try {
+        const rootItems: unknown[] = [];
+        let isCombo = false;
+        const childCourseIds: string[] = [];
+
+        const detailRes = await rwaFetchJson<{
+          isCombo?: boolean;
+          hasDemo?: boolean;
+          includedTestSeries?: Array<{ id?: string | number; title?: string; testCount?: number }>;
+        }>(`/digital-courses/paid-courses/owned/${encodeURIComponent(cid)}`, { token, deviceId });
+
+        if (detailRes.ok && detailRes.data?.isCombo) {
+          isCombo = true;
+          const comboRes = await rwaFetchJson<{ items?: RwaPaidCourseRaw[] }>(
+            `/digital-courses/paid-courses/owned/${encodeURIComponent(cid)}/courses?limit=50`,
+            { token, deviceId }
+          );
+          for (const subCourse of comboRes.data?.items || []) {
+            const scid = String(subCourse.id ?? '').trim();
+            if (!scid) continue;
+            childCourseIds.push(scid);
+            linkCourseParent(scid, cid, false);
+            if (!visitedCourses.has(scid)) queue.push(scid);
+            rootItems.push({
+              id: `__COURSE__:${scid}`,
+              course_id: scid,
+              parent_id: '-1',
+              Title: subCourse.title || 'Included Course',
+              title: subCourse.title || 'Included Course',
+              material_type: 'FOLDER',
+              type: 'FOLDER',
+              thumbnail: formatThumbForClient(subCourse.thumbnailUrl || ''),
+              videos_count: 0,
+              files_count: 0
+            });
+          }
+        }
+
+        // Crawl subjects -> chapters -> lessons
+        let subCursor: string | null = null;
+        for (let sp = 0; sp < 10; sp++) {
+          const sq = new URLSearchParams({ limit: '50' });
+          if (subCursor) sq.set('cursor', subCursor);
+          const subRes = await rwaFetchJson<{ items?: RwaSubjectItem[]; nextCursor?: string | null }>(
+            `/digital-courses/paid-courses/owned/${encodeURIComponent(cid)}/subjects?${sq.toString()}`,
+            { token, deviceId }
+          );
+          if (!subRes.ok || !subRes.data) break;
+
+          for (const sub of subRes.data.items || []) {
+            const sid = String(sub.id ?? '').trim();
+            if (!sid) continue;
+            const subFolderId = `__SUB__:${cid}:${sid}`;
+            rootItems.push({
+              id: subFolderId,
+              course_id: cid,
+              parent_id: '-1',
+              Title: sub.title || 'Subject',
+              title: sub.title || 'Subject',
+              material_type: 'FOLDER',
+              type: 'FOLDER',
+              thumbnail: formatThumbForClient(sub.thumbnailUrl || ''),
+              videos_count: sub.lessonCount ?? 0,
+              files_count: 0
+            });
+
+            // Fetch chapters in this subject
+            const chapItems: unknown[] = [];
+            let chCursor: string | null = null;
+            for (let cp = 0; cp < 10; cp++) {
+              const cq = new URLSearchParams({ limit: '50' });
+              if (chCursor) cq.set('cursor', chCursor);
+              const chRes = await rwaFetchJson<{ items?: RwaChapterItem[]; nextCursor?: string | null }>(
+                `/digital-courses/paid-courses/owned/${encodeURIComponent(cid)}/subjects/${encodeURIComponent(sid)}/chapters?${cq.toString()}`,
+                { token, deviceId }
+              );
+              if (!chRes.ok || !chRes.data) break;
+
+              for (const ch of chRes.data.items || []) {
+                const chId = String(ch.id ?? '').trim();
+                if (!chId) continue;
+                const chapFolderId = `__CHAP__:${cid}:${sid}:${chId}`;
+                chapItems.push({
+                  id: chapFolderId,
+                  course_id: cid,
+                  parent_id: subFolderId,
+                  Title: ch.title || 'Chapter',
+                  title: ch.title || 'Chapter',
+                  material_type: 'FOLDER',
+                  type: 'FOLDER',
+                  videos_count: ch.lessonCount ?? 0,
+                  files_count: 0
+                });
+
+                // Fetch lessons in this chapter
+                const lessonItems: unknown[] = [];
+                let lCursor: string | null = null;
+                for (let lp = 0; lp < 10; lp++) {
+                  const lq = new URLSearchParams({ limit: '50' });
+                  if (lCursor) lq.set('cursor', lCursor);
+                  const lesRes = await rwaFetchJson<{ items?: RwaLessonItem[]; nextCursor?: string | null }>(
+                    `/digital-courses/paid-courses/owned/${encodeURIComponent(cid)}/subjects/${encodeURIComponent(sid)}/chapters/${encodeURIComponent(chId)}/lessons?${lq.toString()}`,
+                    { token, deviceId }
+                  );
+                  if (!lesRes.ok || !lesRes.data) break;
+                  for (const lesson of lesRes.data.items || []) {
+                    const mapped = mapRwaLessonToContentItem(lesson, cid, chapFolderId, {
+                      forceUnlocked: true
+                    });
+                    lessonItems.push(mapped);
+                    const lid = String(lesson.id ?? '').trim();
+                    if (lid) {
+                      videosToWarm.push({
+                        courseId: cid,
+                        videoId: lid,
+                        title: String(lesson.title || 'Lecture')
+                      });
+                    }
+                  }
+                  if (!lesRes.data.nextCursor || !(lesRes.data.items || []).length) break;
+                  lCursor = lesRes.data.nextCursor;
+                }
+
+                if (lessonItems.length > 0) {
+                  const nowIso = new Date().toISOString();
+                  accessStore.folderCache[`${cid}::${chapFolderId}`] = {
+                    courseId: cid,
+                    parentId: chapFolderId,
+                    unlocked: true,
+                    updatedAt: nowIso,
+                    items: lessonItems
+                  };
+                  void saveFolderCacheToFirestore(cid, chapFolderId, true, lessonItems);
+                }
+              }
+
+              if (!chRes.data.nextCursor || !(chRes.data.items || []).length) break;
+              chCursor = chRes.data.nextCursor;
+            }
+
+            if (chapItems.length > 0) {
+              const nowIso = new Date().toISOString();
+              accessStore.folderCache[`${cid}::${subFolderId}`] = {
+                courseId: cid,
+                parentId: subFolderId,
+                unlocked: true,
+                updatedAt: nowIso,
+                items: chapItems
+              };
+              void saveFolderCacheToFirestore(cid, subFolderId, true, chapItems);
+            }
+          }
+
+          if (!subRes.data.nextCursor || !(subRes.data.items || []).length) break;
+          subCursor = subRes.data.nextCursor;
+        }
+
+        if (rootItems.length > 0) {
+          const nowIso = new Date().toISOString();
+          accessStore.folderCache[`${cid}::-1`] = {
+            courseId: cid,
+            parentId: '-1',
+            unlocked: true,
+            updatedAt: nowIso,
+            items: rootItems
+          };
+          void saveFolderCacheToFirestore(cid, '-1', true, rootItems);
+        }
+
+        // Crawl course extras (live, recent, tests)
+        const [currentLive, prevLive, testSeriesRes] = await Promise.all([
+          rwaFetchJson<{ items?: RwaLessonItem[] }>(
+            `/web/live-classes?scope=enrolled&courseId=${encodeURIComponent(cid)}&status=current&limit=20`,
+            { token, deviceId }
+          ),
+          rwaFetchJson<{ items?: RwaLessonItem[] }>(
+            `/web/live-classes?scope=enrolled&courseId=${encodeURIComponent(cid)}&status=completed&limit=20`,
+            { token, deviceId }
+          ),
+          rwaFetchJson<{
+            items?: Array<{ id?: string | number; title?: string; totalTests?: number; testCount?: number }>;
+          }>(`/app/me/courses/${encodeURIComponent(cid)}/test-series`, { token, deviceId })
+        ]);
+
+        const live: unknown[] = [];
+        const recent: unknown[] = [];
+        const tests: Array<{
+          id: string;
+          title: string;
+          questions: number;
+          marks: number;
+          durationMins: number;
+        }> = [];
+
+        for (const item of currentLive.data?.items || []) {
+          const mapped = mapRwaLessonToContentItem(item, cid, '-1', { forceUnlocked: true });
+          live.push(mapped);
+          const lid = String(item.id ?? '').trim();
+          if (lid) {
+            videosToWarm.push({ courseId: cid, videoId: lid, title: String(item.title || 'Live Class'), isLiveClass: true });
+          }
+        }
+        for (const item of prevLive.data?.items || []) {
+          const mapped = mapRwaLessonToContentItem(item, cid, '-1', { forceUnlocked: true });
+          recent.push(mapped);
+          const lid = String(item.id ?? '').trim();
+          if (lid) {
+            videosToWarm.push({ courseId: cid, videoId: lid, title: String(item.title || 'Recorded Live'), isLiveClass: true });
+          }
+        }
+        for (const ts of testSeriesRes.data?.items || []) {
+          const tid = String(ts.id ?? '').trim();
+          if (!tid) continue;
+          tests.push({
+            id: tid,
+            title: String(ts.title || 'Test Series'),
+            questions: Number(ts.totalTests || ts.testCount || 0),
+            marks: 0,
+            durationMins: 0
+          });
+        }
+        if (tests.length === 0 && Array.isArray(detailRes.data?.includedTestSeries)) {
+          for (const ts of detailRes.data.includedTestSeries) {
+            const tid = String(ts.id ?? '').trim();
+            if (!tid) continue;
+            tests.push({
+              id: tid,
+              title: String(ts.title || 'Included Test Series'),
+              questions: Number(ts.testCount || 0),
+              marks: 0,
+              durationMins: 0
+            });
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const extrasData = { live, recent, tests };
+        if (live.length > 0 || recent.length > 0 || tests.length > 0) {
+          accessStore.extrasCache[cid] = {
+            courseId: cid,
+            unlocked: true,
+            updatedAt: nowIso,
+            data: extrasData
+          };
+        }
+
+        const batchObj = batchById.get(cid);
+        void saveCourseCacheToFirestore({
+          courseId: cid,
+          ...(batchObj ? { batch: toStoredBatchRecord(batchObj) } : {}),
+          ...(accessStore.courseParents[cid] ? { parentCourseId: accessStore.courseParents[cid] } : {}),
+          isCombo,
+          ...(childCourseIds.length > 0 ? { childCourseIds } : {}),
+          extras: extrasData,
+          cachedAt: nowIso,
+          updatedAt: nowIso
+        });
+      } catch {}
+    }
+
+    // Warm video & PDF access links with bounded concurrency (batch of 3, up to 250 lectures)
+    const uniqueVideos = Array.from(
+      new Map(videosToWarm.map((v) => [`${v.courseId}::${v.videoId}`, v])).values()
+    ).slice(0, 250);
+
+    for (let idx = 0; idx < uniqueVideos.length; idx += 3) {
+      const chunk = uniqueVideos.slice(idx, idx + 3);
+      await Promise.all(
+        chunk.map((v) =>
+          warmSingleVideoStreamToCacheAndFirestore({
+            courseId: v.courseId,
+            videoId: v.videoId,
+            title: v.title,
+            token,
+            deviceId,
+            isLiveClass: v.isLiveClass
+          })
+        )
+      );
+    }
+
+    saveAccessStore();
+    const completedAt = new Date().toISOString();
+    const latestAcc = userStore.accounts[accountKey];
+    if (latestAcc) {
+      latestAcc.fullCacheCompletedAt = completedAt;
+      latestAcc.cachedCourseIds = mergeUniqueIds(latestAcc.cachedCourseIds, Array.from(visitedCourses));
+      latestAcc.updatedAt = completedAt;
+      saveUserStore();
+      syncRefreshedTokensToFirestoreAndPinStore(latestAcc);
+    }
+  } finally {
+    fullCourseCrawlInFlight.delete(accountKey);
+  }
+}
+
 async function warmComboHierarchyForCourses(
   courseIds: string[],
   accountKey: string
@@ -2646,7 +3444,7 @@ async function createLoggedInRwaSession(params: {
   firstName?: string;
   userObj?: { id?: string; name?: string; firstName?: string; phone?: string; mobile?: string; email?: string };
   localEnrolledIds?: Array<string | number>;
-  authMethod?: 'password' | 'otp';
+  authMethod?: 'password' | 'otp' | 'pin';
   credentialAuth?: {
     loginId: string;
     password: string;
@@ -2690,6 +3488,7 @@ async function createLoggedInRwaSession(params: {
 
   const accountKey = getAccountKey(resolvedUserId, resolvedMobile, resolvedEmail);
   const existingAccount = userStore.accounts[accountKey];
+  const existingFsUser = await getUserFromFirestore(accountKey);
 
   // Merge any previously saved identifier-linked unlocked batches from all three auth stores
   const priorStored = collectUnlockedFromAllAuthStores({
@@ -2702,35 +3501,49 @@ async function createLoggedInRwaSession(params: {
   const syncedBatchIds = accountData.userBatches.map((b) => b.id);
   const verifiedCourseIds = mergeUniqueIds(
     existingAccount?.verifiedCourseIds,
+    existingFsUser?.unlockedBatchIds,
     priorStored.batchIds,
     accountData.enrolledIds,
     syncedBatchIds
   );
   const mergedEnrolledIds = mergeUniqueIds(
     existingAccount?.enrolledIds,
+    existingFsUser?.enrolledIds,
     verifiedCourseIds,
     localEnrolledIds
   );
   const mergedSyncedBatches = mergeBatches(
     existingAccount?.syncedBatches,
+    Array.isArray(existingFsUser?.syncedBatches)
+      ? (existingFsUser.syncedBatches as unknown as NormalizedBatch[])
+      : [],
     priorStored.batches,
     accountData.userBatches
   );
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAtMs = nowMs + ONE_YEAR_MS;
+  const expiresAtIso = new Date(expiresAtMs).toISOString();
+  const resolvedTokenExpIso = resolveTokenExpiryIso(accessToken, accessTokenExpiresAt);
+  const linkedUsername = findLinkedUsernameForAccount(accountKey, existingFsUser?.username);
+
   userStore.accounts[accountKey] = {
     accountKey,
     userId: resolvedUserId,
     mobile: resolvedMobile,
     email: resolvedEmail,
     firstName: resolvedFirstName,
+    ...(linkedUsername ? { username: linkedUsername } : {}),
     token: accessToken,
     refreshToken,
-    accessTokenExpiresAt,
+    accessTokenExpiresAt: resolvedTokenExpIso || accessTokenExpiresAt,
     deviceId,
     enrolledIds: mergedEnrolledIds,
     verifiedCourseIds,
     syncedBatches: mergedSyncedBatches,
+    fullCacheCompletedAt: existingAccount?.fullCacheCompletedAt || existingFsUser?.fullCacheCompletedAt,
+    cachedCourseIds: mergeUniqueIds(existingAccount?.cachedCourseIds, existingFsUser?.cachedCourseIds),
     updatedAt: nowIso
   };
 
@@ -2742,14 +3555,78 @@ async function createLoggedInRwaSession(params: {
     mobile: resolvedMobile,
     email: resolvedEmail,
     firstName: resolvedFirstName,
+    ...(linkedUsername ? { username: linkedUsername } : {}),
     token: accessToken,
     refreshToken,
-    accessTokenExpiresAt,
+    accessTokenExpiresAt: resolvedTokenExpIso || accessTokenExpiresAt,
     deviceId,
-    createdAt: nowIso
+    createdAt: nowIso,
+    expiresAt: expiresAtIso,
+    expiresAtMs
   };
   userStore.sessions[sessionId] = session;
   saveUserStore();
+
+  // Save plain upstream tokens + user info + 1-year session to Firebase Firestore
+  void saveUserToFirestore({
+    accountKey,
+    userId: resolvedUserId,
+    mobile: resolvedMobile,
+    email: resolvedEmail,
+    firstName: resolvedFirstName,
+    ...(linkedUsername ? { username: linkedUsername, usernameLower: linkedUsername.toLowerCase() } : {}),
+    ...(existingFsUser?.pin ? { pin: existingFsUser.pin } : {}),
+    accessToken,
+    refreshToken: refreshToken || '',
+    accessTokenExpiresAt: resolvedTokenExpIso || accessTokenExpiresAt || '',
+    deviceId,
+    authMethod,
+    unlockedBatchIds: verifiedCourseIds,
+    enrolledIds: mergedEnrolledIds,
+    syncedBatches: mergedSyncedBatches.map(toStoredBatchRecord),
+    fullCacheCompletedAt: userStore.accounts[accountKey]?.fullCacheCompletedAt,
+    cachedCourseIds: userStore.accounts[accountKey]?.cachedCourseIds,
+    createdAt: existingFsUser?.createdAt || nowIso,
+    updatedAt: nowIso
+  });
+
+  void saveSessionToFirestore({
+    sessionId,
+    accountDocId: toSafeFirestoreDocId(accountKey),
+    accountKey,
+    userId: resolvedUserId,
+    mobile: resolvedMobile,
+    email: resolvedEmail,
+    firstName: resolvedFirstName,
+    username: linkedUsername,
+    token: accessToken,
+    refreshToken: refreshToken || '',
+    accessTokenExpiresAt: resolvedTokenExpIso || accessTokenExpiresAt || '',
+    deviceId,
+    createdAt: nowIso,
+    expiresAt: expiresAtIso,
+    expiresAtMs,
+    updatedAt: nowIso
+  });
+
+  // Also refresh linked pin_logins tokens if user already configured a quick PIN
+  let pinChanged = false;
+  for (const [k, pinRec] of Object.entries(pinLoginsStore.users)) {
+    if (pinRec.accountKey === accountKey) {
+      pinLoginsStore.users[k] = {
+        ...pinRec,
+        accessToken,
+        refreshToken: refreshToken || pinRec.refreshToken || '',
+        accessTokenExpiresAt: resolvedTokenExpIso || accessTokenExpiresAt || pinRec.accessTokenExpiresAt || '',
+        unlockedBatchIds: verifiedCourseIds,
+        syncedBatches: mergedSyncedBatches.map(toStoredBatchRecord),
+        updatedAt: nowIso
+      };
+      pinChanged = true;
+      void savePinMappingToFirestore(pinLoginsStore.users[k]!);
+    }
+  }
+  if (pinChanged) savePinLoginsStore();
 
   // Persist user record to the matching auth store based on login type:
   // 1) Email/ID + Password -> credentials.json
@@ -2798,6 +3675,13 @@ async function createLoggedInRwaSession(params: {
     accountKey
   });
   void warmComboHierarchyForCourses(verifiedCourseIds, accountKey);
+
+  // On first login (or when new uncached courses exist), crawl ALL batches/lectures/videos/PDFs into Firestore
+  const cachedSet = new Set(userStore.accounts[accountKey]?.cachedCourseIds || []);
+  const hasUncachedCourse = verifiedCourseIds.some((id) => id && !id.startsWith('free_') && !cachedSet.has(id));
+  if (!userStore.accounts[accountKey]?.fullCacheCompletedAt || hasUncachedCourse) {
+    void warmFullCourseDataToFirestore(verifiedCourseIds, accountKey, mergedSyncedBatches);
+  }
 
   let fullCatalog: NormalizedBatch[] = [];
   try {
@@ -3188,9 +4072,9 @@ app.post('/api/auth/password_login', async (req: Request, res: Response) => {
   }
 });
 
-// API: Restore current session & sync RWA user batches
+// API: Restore current session (checks local store + 1-year Firestore sessions) & sync RWA user batches
 app.get('/api/auth/session', async (req: Request, res: Response) => {
-  const rawSession = resolveSessionFromReq(req);
+  const rawSession = await resolveSessionFromReqAsync(req);
   if (!rawSession) {
     return res.status(401).json({ success: false, authenticated: false });
   }
@@ -3225,6 +4109,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
       account.syncedBatches = mergedSyncedBatches;
       account.updatedAt = new Date().toISOString();
       saveUserStore();
+      syncRefreshedTokensToFirestoreAndPinStore(account);
     }
     recordUnlockedCourses({
       courseIds: verifiedCourseIds,
@@ -3243,19 +4128,378 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   });
 });
 
+// API: Configure Username + PIN for zero-OTP login across any domain/deployment
+app.post('/api/auth/set_pin', async (req: Request, res: Response) => {
+  const rawSession = await resolveSessionFromReqAsync(req);
+  if (!rawSession) {
+    return res.status(401).json({ success: false, msg: 'Please log in first before setting a PIN.' });
+  }
+
+  const rawUsername = String(req.body?.username || '').trim();
+  const rawPin = String(req.body?.pin || '').trim();
+  const usernameLower = rawUsername.toLowerCase();
+
+  if (!/^[a-zA-Z0-9._-]{3,32}$/.test(rawUsername)) {
+    return res.status(400).json({
+      success: false,
+      msg: 'Username must be 3-32 characters (letters, numbers, ., _, -).'
+    });
+  }
+  if (rawPin.length < 4 || rawPin.length > 12) {
+    return res.status(400).json({
+      success: false,
+      msg: 'PIN must be between 4 and 12 characters.'
+    });
+  }
+
+  const session = await ensureFreshSessionToken(rawSession);
+  const account = userStore.accounts[session.accountKey];
+
+  const existingLocal = pinLoginsStore.users[usernameLower];
+  const existingFs = await getPinMappingFromFirestore(usernameLower);
+  const existingOwner = existingLocal?.accountKey || existingFs?.accountKey;
+  if (existingOwner && existingOwner !== session.accountKey) {
+    return res.status(409).json({
+      success: false,
+      msg: 'This username is already taken. Please choose another username.'
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const verifiedCourseIds = mergeUniqueIds(
+    account?.verifiedCourseIds,
+    account?.enrolledIds
+  );
+  const syncedBatches = account?.syncedBatches || [];
+
+  // Remove any old username mapping owned by this same accountKey so only active username points to it
+  for (const [k, rec] of Object.entries(pinLoginsStore.users)) {
+    if (rec.accountKey === session.accountKey && k !== usernameLower) {
+      delete pinLoginsStore.users[k];
+    }
+  }
+
+  const pinRecord: FirestorePinRecord = {
+    username: rawUsername,
+    usernameLower,
+    pin: rawPin,
+    accountDocId: toSafeFirestoreDocId(session.accountKey),
+    accountKey: session.accountKey,
+    userId: account?.userId || session.userId,
+    mobile: account?.mobile || session.mobile,
+    email: account?.email || session.email || '',
+    firstName: account?.firstName || session.firstName,
+    accessToken: account?.token || session.token,
+    refreshToken: account?.refreshToken || session.refreshToken || '',
+    accessTokenExpiresAt:
+      resolveTokenExpiryIso(
+        account?.token || session.token,
+        account?.accessTokenExpiresAt || session.accessTokenExpiresAt
+      ) || '',
+    deviceId: account?.deviceId || session.deviceId,
+    unlockedBatchIds: verifiedCourseIds,
+    syncedBatches: syncedBatches.map(toStoredBatchRecord),
+    createdAt: existingLocal?.createdAt || existingFs?.createdAt || nowIso,
+    updatedAt: nowIso
+  };
+
+  pinLoginsStore.users[usernameLower] = pinRecord;
+  savePinLoginsStore();
+
+  if (account) {
+    account.username = rawUsername;
+    account.updatedAt = nowIso;
+  }
+  session.username = rawUsername;
+  saveUserStore();
+
+  const firestoreSaved = await savePinMappingToFirestore(pinRecord);
+  void saveSessionToFirestore({
+    sessionId: session.sessionId,
+    accountDocId: toSafeFirestoreDocId(session.accountKey),
+    accountKey: session.accountKey,
+    userId: session.userId,
+    mobile: session.mobile,
+    email: session.email || '',
+    firstName: session.firstName,
+    username: rawUsername,
+    token: session.token,
+    refreshToken: session.refreshToken || '',
+    accessTokenExpiresAt: session.accessTokenExpiresAt || '',
+    deviceId: session.deviceId,
+    createdAt: session.createdAt,
+    expiresAt: session.expiresAt || new Date(Date.now() + ONE_YEAR_MS).toISOString(),
+    expiresAtMs: session.expiresAtMs || Date.now() + ONE_YEAR_MS,
+    updatedAt: nowIso
+  });
+
+  return res.json({
+    success: true,
+    username: rawUsername,
+    firestoreSaved,
+    session: toClientSession(session, nowIso)
+  });
+});
+
+// API: Login with Username + PIN (restores saved upstream tokens + 1-year session + cached batches from Firestore with zero OTP)
+app.post('/api/auth/pin_login', async (req: Request, res: Response) => {
+  const rawUsername = String(req.body?.username || '').trim();
+  const rawPin = String(req.body?.pin || '').trim();
+  const localEnrolledIds = Array.isArray(req.body?.localEnrolledIds)
+    ? (req.body.localEnrolledIds as Array<string | number>)
+    : [];
+
+  if (!rawUsername || !rawPin) {
+    return res.status(400).json({ success: false, msg: 'Username and PIN are required.' });
+  }
+
+  const usernameLower = rawUsername.toLowerCase();
+  const fsRecord = await getPinMappingFromFirestore(usernameLower);
+  const localRecord = pinLoginsStore.users[usernameLower];
+  const matched = fsRecord || localRecord;
+
+  if (!matched) {
+    return res.status(404).json({
+      success: false,
+      msg: 'Username not found. Please sign in once with OTP or Password and set up a Quick PIN.'
+    });
+  }
+
+  if (String(matched.pin) !== rawPin) {
+    return res.status(401).json({ success: false, msg: 'Incorrect PIN. Please try again.' });
+  }
+
+  // Keep local pin store synced with Firestore record
+  pinLoginsStore.users[usernameLower] = matched;
+  savePinLoginsStore();
+
+  const restoredBatches: NormalizedBatch[] = (matched.syncedBatches || [])
+    .filter((b) => Boolean(b && b.id && b.title))
+    .map((b) => ({
+      ...(b as unknown as NormalizedBatch),
+      id: String(b.id),
+      title: String(b.title),
+      thumbnail: unwrapImgProxy(String(b.thumbnail || ''))
+    }));
+
+  const accountKey =
+    matched.accountKey || getAccountKey(matched.userId, matched.mobile, matched.email);
+  const existingAccount = userStore.accounts[accountKey];
+  const deviceId = matched.deviceId || existingAccount?.deviceId || crypto.randomUUID();
+
+  let activeAccount: UserAccountRecord = {
+    accountKey,
+    userId: matched.userId || existingAccount?.userId || matched.username,
+    mobile: matched.mobile || existingAccount?.mobile || '',
+    email: matched.email || existingAccount?.email || '',
+    firstName: matched.firstName || existingAccount?.firstName || matched.username,
+    username: matched.username,
+    token: matched.accessToken || existingAccount?.token || '',
+    refreshToken: matched.refreshToken || existingAccount?.refreshToken,
+    accessTokenExpiresAt: matched.accessTokenExpiresAt || existingAccount?.accessTokenExpiresAt,
+    deviceId,
+    enrolledIds: mergeUniqueIds(
+      existingAccount?.enrolledIds,
+      matched.unlockedBatchIds,
+      localEnrolledIds
+    ),
+    verifiedCourseIds: mergeUniqueIds(
+      existingAccount?.verifiedCourseIds,
+      matched.unlockedBatchIds,
+      restoredBatches.map((b) => b.id)
+    ),
+    syncedBatches: mergeBatches(existingAccount?.syncedBatches, restoredBatches),
+    fullCacheCompletedAt: existingAccount?.fullCacheCompletedAt,
+    cachedCourseIds: existingAccount?.cachedCourseIds,
+    updatedAt: new Date().toISOString()
+  };
+
+  // Auto-refresh upstream token if expired or close to expiry before creating session
+  activeAccount = await ensureFreshAccountToken(activeAccount, false, 300_000);
+
+  // Pull live updates if token is valid
+  if (activeAccount.token) {
+    try {
+      let liveData = await fetchRwaUserAccountData(activeAccount.token, deviceId);
+      if (liveData.enrolledIds.length === 0 && liveData.userBatches.length === 0 && activeAccount.refreshToken) {
+        activeAccount = await ensureFreshAccountToken(activeAccount, true);
+        liveData = await fetchRwaUserAccountData(activeAccount.token, deviceId);
+      }
+      if (liveData.userBatches.length > 0 || liveData.enrolledIds.length > 0) {
+        activeAccount.verifiedCourseIds = mergeUniqueIds(
+          activeAccount.verifiedCourseIds,
+          liveData.enrolledIds,
+          liveData.userBatches.map((b) => b.id)
+        );
+        activeAccount.enrolledIds = mergeUniqueIds(
+          activeAccount.enrolledIds,
+          activeAccount.verifiedCourseIds
+        );
+        activeAccount.syncedBatches = mergeBatches(
+          activeAccount.syncedBatches,
+          liveData.userBatches
+        );
+      }
+    } catch {}
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAtMs = nowMs + ONE_YEAR_MS;
+  const expiresAtIso = new Date(expiresAtMs).toISOString();
+  activeAccount.updatedAt = nowIso;
+  userStore.accounts[accountKey] = activeAccount;
+
+  const sessionId = crypto.randomUUID();
+  const session: SessionRecord = {
+    sessionId,
+    accountKey,
+    userId: activeAccount.userId,
+    mobile: activeAccount.mobile,
+    email: activeAccount.email || '',
+    firstName: activeAccount.firstName,
+    username: matched.username,
+    token: activeAccount.token,
+    refreshToken: activeAccount.refreshToken,
+    accessTokenExpiresAt: activeAccount.accessTokenExpiresAt,
+    deviceId,
+    createdAt: nowIso,
+    expiresAt: expiresAtIso,
+    expiresAtMs
+  };
+  userStore.sessions[sessionId] = session;
+  saveUserStore();
+
+  // Persist 1-year session + synced tokens to Firestore
+  syncRefreshedTokensToFirestoreAndPinStore(activeAccount);
+  void saveSessionToFirestore({
+    sessionId,
+    accountDocId: toSafeFirestoreDocId(accountKey),
+    accountKey,
+    userId: session.userId,
+    mobile: session.mobile,
+    email: session.email || '',
+    firstName: session.firstName,
+    username: matched.username,
+    token: session.token,
+    refreshToken: session.refreshToken || '',
+    accessTokenExpiresAt: session.accessTokenExpiresAt || '',
+    deviceId,
+    createdAt: nowIso,
+    expiresAt: expiresAtIso,
+    expiresAtMs,
+    updatedAt: nowIso
+  });
+
+  // Record course access & hydrate cached folders/extras/streams from Firestore immediately
+  const verifiedIds = activeAccount.verifiedCourseIds || [];
+  recordUnlockedCourses({
+    courseIds: verifiedIds,
+    batches: activeAccount.syncedBatches,
+    accountKey
+  });
+
+  void (async () => {
+    try {
+      const hydrated = await loadCourseHierarchyFromFirestore(verifiedIds);
+      let accessDirty = false;
+      for (const fc of hydrated.courses) {
+        if (fc.extras) {
+          accessStore.extrasCache[fc.courseId] = {
+            courseId: fc.courseId,
+            unlocked: true,
+            updatedAt: fc.updatedAt,
+            data: fc.extras
+          };
+          accessDirty = true;
+        }
+        if (fc.parentCourseId) {
+          linkCourseParent(fc.courseId, fc.parentCourseId, false);
+          accessDirty = true;
+        }
+      }
+      for (const ff of hydrated.folders) {
+        accessStore.folderCache[`${ff.courseId}::${ff.parentId}`] = {
+          courseId: ff.courseId,
+          parentId: ff.parentId,
+          unlocked: ff.unlocked,
+          updatedAt: ff.updatedAt,
+          items: ff.items
+        };
+        accessDirty = true;
+      }
+      for (const fsEntry of hydrated.streams) {
+        persistStreamEntry(
+          {
+            courseId: fsEntry.courseId,
+            videoId: fsEntry.videoId,
+            title: fsEntry.title,
+            decoded_video_link: fsEntry.decoded_video_link,
+            file_link: fsEntry.file_link,
+            qualities: fsEntry.qualities,
+            decoded_pdf_link: fsEntry.decoded_pdf_link,
+            class_pdfs: fsEntry.class_pdfs,
+            thumbnail: fsEntry.thumbnail,
+            isLiveClass: fsEntry.isLiveClass,
+            updatedAt: fsEntry.updatedAt
+          },
+          false
+        );
+        accessDirty = true;
+      }
+      if (accessDirty) saveAccessStore();
+      if (hydrated.folders.length === 0 && activeAccount.token) {
+        void warmFullCourseDataToFirestore(verifiedIds, accountKey, activeAccount.syncedBatches);
+      }
+    } catch {}
+  })();
+
+  let fullCatalog: NormalizedBatch[] = [];
+  try {
+    const liveCatalog = await fetchRwaCourseCatalog();
+    const toPersist = mergeBatches(liveCatalog.batches, activeAccount.syncedBatches);
+    fullCatalog = upsertBatchesInPublicFile(toPersist, {
+      replaceWithUpstream: liveCatalog.batches.length > 0,
+      categories: liveCatalog.categories
+    });
+  } catch {
+    const persisted = upsertBatchesInPublicFile(activeAccount.syncedBatches);
+    fullCatalog = mergeBatches(persisted, activeAccount.syncedBatches).map(formatBatchForClient);
+  }
+
+  return res.json({
+    success: true,
+    session: toClientSession(session, nowIso),
+    enrolledIds: activeAccount.enrolledIds,
+    unlockedIds: getAllUnlockedCourseIds(),
+    syncedBatches: activeAccount.syncedBatches.map(formatBatchForClient),
+    catalogBatches: fullCatalog
+  });
+});
+
+// API: Diagnostic check for Firestore availability
+app.get('/api/auth/firestore_status', async (_req: Request, res: Response) => {
+  const result = await probeFirestoreConnection(true);
+  return res.json(result);
+});
+
 // API: Logout (ends active client session ONLY; keeps RWA account token & unlocked batch access intact on server)
 app.post('/api/auth/logout', async (req: Request, res: Response) => {
-  const session = resolveSessionFromReq(req);
+  const sessionId = extractSessionIdFromReq(req);
+  const session = await resolveSessionFromReqAsync(req);
   if (session) {
     delete userStore.sessions[session.sessionId];
     saveUserStore();
+  }
+  if (sessionId) {
+    void deleteSessionFromFirestore(sessionId);
   }
   return res.json({ success: true });
 });
 
 // API: Sync enrolled/saved batches for authenticated session
 app.all('/api/user/sync', async (req: Request, res: Response) => {
-  const rawSession = resolveSessionFromReq(req);
+  const rawSession = await resolveSessionFromReqAsync(req);
   if (!rawSession) {
     return res.status(401).json({ success: false, msg: 'Active authenticated session is required.' });
   }
@@ -3304,6 +4548,7 @@ app.all('/api/user/sync', async (req: Request, res: Response) => {
     }
     account.updatedAt = new Date().toISOString();
     saveUserStore();
+    syncRefreshedTokensToFirestoreAndPinStore(account);
 
     if (incomingBatches.length > 0 || explicitUnlockedBatches.length > 0) {
       upsertBatchesInPublicFile(mergeBatches(incomingBatches, explicitUnlockedBatches));
@@ -3323,6 +4568,7 @@ app.all('/api/user/sync', async (req: Request, res: Response) => {
       account.syncedBatches = mergeBatches(account.syncedBatches, liveData.userBatches);
       account.updatedAt = new Date().toISOString();
       saveUserStore();
+      syncRefreshedTokensToFirestoreAndPinStore(account);
       if (liveData.userBatches.length > 0) {
         upsertBatchesInPublicFile(liveData.userBatches);
       }
@@ -3332,6 +4578,7 @@ app.all('/api/user/sync', async (req: Request, res: Response) => {
         accountKey: account.accountKey
       });
       void warmComboHierarchyForCourses(verifiedIds, account.accountKey);
+      void warmFullCourseDataToFirestore(verifiedIds, account.accountKey, account.syncedBatches);
     }
   }
 
@@ -3381,12 +4628,17 @@ function persistStreamEntry(entry: PersistedStreamEntry, persist = true) {
       ? entry.class_pdfs
       : existing?.class_pdfs;
 
-  accessStore.streamCache[key] = {
+  const finalEntry: PersistedStreamEntry = {
     ...(existing || {}),
     ...entry,
     decoded_pdf_link: entry.decoded_pdf_link || existing?.decoded_pdf_link || null,
     ...(mergedPdfs && mergedPdfs.length > 0 ? { class_pdfs: mergedPdfs } : {})
   };
+  accessStore.streamCache[key] = finalEntry;
+
+  if (finalEntry.decoded_video_link) {
+    void saveStreamCacheToFirestore(finalEntry);
+  }
 
   if (persist) {
     saveAccessStore();
@@ -3540,7 +4792,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     return res.status(400).json({ error: 'course_id is required' });
   }
 
-  const rawSession = resolveSessionFromReq(req);
+  const rawSession = await resolveSessionFromReqAsync(req);
   const { targetCourseId, parentCourseHint } = resolveTargetCourseForFolder(rawCourseId, parentId);
   const accessCtx = await resolveCourseAccessContext(targetCourseId, rawSession, parentCourseHint);
   const accessTier = accessCtx.isPersistedUnlocked ? 'unlocked' : 'public';
@@ -3550,6 +4802,36 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL) {
     return res.json(cached.data);
+  }
+
+  // Instant serve from Firestore cache if unlocked snapshot exists (makes course navigation instant on new deploys)
+  if (!accessStore.folderCache[folderStoreKey]?.items?.length) {
+    const fsFolder = await getFolderCacheFromFirestore(targetCourseId, parentId);
+    if (fsFolder && Array.isArray(fsFolder.items) && fsFolder.items.length > 0) {
+      accessStore.folderCache[folderStoreKey] = {
+        courseId: fsFolder.courseId,
+        parentId: fsFolder.parentId,
+        unlocked: fsFolder.unlocked,
+        updatedAt: fsFolder.updatedAt,
+        items: fsFolder.items
+      };
+      saveAccessStore();
+      if (fsFolder.unlocked || accessCtx.isPersistedUnlocked) {
+        const fastItems = fsFolder.items.map((entry) =>
+          entry && typeof entry === 'object' ? { ...(entry as Record<string, unknown>), locked: false } : entry
+        );
+        const fastPayload = { status: 200, message: 'Success', data: fastItems };
+        cache.set(cacheKey, { time: Date.now(), data: fastPayload });
+        return res.json(fastPayload);
+      }
+    }
+  } else if (accessStore.folderCache[folderStoreKey]?.unlocked) {
+    const fastItems = accessStore.folderCache[folderStoreKey].items.map((entry) =>
+      entry && typeof entry === 'object' ? { ...(entry as Record<string, unknown>), locked: false } : entry
+    );
+    const fastPayload = { status: 200, message: 'Success', data: fastItems };
+    cache.set(cacheKey, { time: Date.now(), data: fastPayload });
+    return res.json(fastPayload);
   }
 
   try {
@@ -3802,6 +5084,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
           updatedAt: new Date().toISOString(),
           items
         };
+        void saveFolderCacheToFirestore(targetCourseId, parentId, resolvedWithUnlockedAccess, items);
       }
       saveAccessStore();
     }
@@ -3835,13 +5118,31 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'course_id is required' });
   }
 
-  const rawSession = resolveSessionFromReq(req);
+  const rawSession = await resolveSessionFromReqAsync(req);
   const accessCtx = await resolveCourseAccessContext(rawCourseId, rawSession);
   const accessTier = accessCtx.isPersistedUnlocked ? 'unlocked' : 'public';
   const cacheKey = `rwa_extras_${rawCourseId}_${accessTier}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL) {
     return res.json(cached.data);
+  }
+
+  if (!accessStore.extrasCache[rawCourseId]) {
+    const fsCourse = await getCourseCacheFromFirestore(rawCourseId);
+    if (
+      fsCourse?.extras &&
+      (fsCourse.extras.live.length > 0 || fsCourse.extras.recent.length > 0 || fsCourse.extras.tests.length > 0)
+    ) {
+      accessStore.extrasCache[rawCourseId] = {
+        courseId: rawCourseId,
+        unlocked: true,
+        updatedAt: fsCourse.updatedAt,
+        data: fsCourse.extras
+      };
+      saveAccessStore();
+      cache.set(cacheKey, { time: Date.now(), data: fsCourse.extras });
+      return res.json(fsCourse.extras);
+    }
   }
 
   try {
@@ -4026,12 +5327,19 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
     }
 
     if (live.length > 0 || recent.length > 0 || tests.length > 0) {
+      const nowIso = new Date().toISOString();
       accessStore.extrasCache[rawCourseId] = {
         courseId: rawCourseId,
         unlocked: accessCtx.isPersistedUnlocked,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
         data: payload
       };
+      void saveCourseCacheToFirestore({
+        courseId: rawCourseId,
+        extras: payload,
+        cachedAt: nowIso,
+        updatedAt: nowIso
+      });
     }
     saveAccessStore();
     cache.set(cacheKey, { time: Date.now(), data: payload });
@@ -4056,7 +5364,7 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     return res.status(400).json({ error: 'course_id and video_id are required' });
   }
 
-  const rawSession = resolveSessionFromReq(req);
+  const rawSession = await resolveSessionFromReqAsync(req);
   const accessCtx = await resolveCourseAccessContext(courseId, rawSession);
   const accessTier = accessCtx.isPersistedUnlocked ? 'unlocked' : 'public';
   const cacheKey = `rwa_video_${courseId}_${videoId}_${accessTier}`;
@@ -4065,7 +5373,28 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     return res.json(cached.data);
   }
 
-  const persistedStream = getPersistedStreamEntry(courseId, videoId);
+  let persistedStream = getPersistedStreamEntry(courseId, videoId);
+  if (!persistedStream) {
+    const fsStream = await getStreamCacheFromFirestore(courseId, videoId);
+    if (fsStream && fsStream.decoded_video_link) {
+      const restoredEntry: PersistedStreamEntry = {
+        courseId: fsStream.courseId,
+        videoId: fsStream.videoId,
+        title: fsStream.title,
+        decoded_video_link: fsStream.decoded_video_link,
+        file_link: fsStream.file_link,
+        qualities: fsStream.qualities,
+        decoded_pdf_link: fsStream.decoded_pdf_link,
+        class_pdfs: fsStream.class_pdfs,
+        thumbnail: fsStream.thumbnail,
+        isLiveClass: fsStream.isLiveClass,
+        updatedAt: fsStream.updatedAt
+      };
+      accessStore.streamCache[`${fsStream.courseId}::${fsStream.videoId}`] = restoredEntry;
+      saveAccessStore();
+      persistedStream = restoredEntry;
+    }
+  }
   let meta = classMetaCache.get(`${courseId}_${videoId}`);
 
   // Fast-path for YouTube streams or freshly cached stream records persisted on the server

@@ -1,0 +1,6 @@
+{
+  "name": "GB STUDY",
+  "description": "Rojgar With Ankit - Batches, live & recorded lectures, study notes, PDFs, and comprehensive competitive exam preparation portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

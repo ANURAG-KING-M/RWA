@@ -15,35 +15,39 @@ import {
 } from 'lucide-react';
 import type { Batch, UserSession } from '../types.ts';
 
-interface LoginModalProps {
-  isOpen: boolean;
-  onClose: () => void;
+export interface LoginSuccessPayload {
+  session: UserSession;
+  enrolledIds: string[];
+  unlockedIds?: string[];
+  syncedBatches: Batch[];
+  catalogBatches?: Batch[];
+}
+
+interface AuthFormProps {
   session: UserSession | null;
   enrolledCount: number;
   localEnrolledIds: string[];
-  localBatches?: Batch[];
-  onLoginSuccess: (payload: {
-    session: UserSession;
-    enrolledIds: string[];
-    unlockedIds?: string[];
-    syncedBatches: Batch[];
-    catalogBatches?: Batch[];
-  }) => void;
+  onLoginSuccess: (payload: LoginSuccessPayload) => void;
+  onSessionUpdate?: (session: UserSession) => void;
   onSyncNow: () => Promise<void>;
   onLogout: () => Promise<void>;
+  onClose?: () => void;
+  isGate?: boolean;
 }
 
-export const LoginModal: React.FC<LoginModalProps> = ({
-  isOpen,
-  onClose,
+export const AuthCardContent: React.FC<AuthFormProps> = ({
   session,
   enrolledCount,
   localEnrolledIds,
   onLoginSuccess,
+  onSessionUpdate,
   onSyncNow,
-  onLogout
+  onLogout,
+  onClose,
+  isGate = false
 }) => {
   const [loginMode, setLoginMode] = useState<'otp' | 'password'>('otp');
+
   const [mobile, setMobile] = useState('');
   const [otp, setOtp] = useState('');
   const [otpRequestId, setOtpRequestId] = useState('');
@@ -60,17 +64,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [status, setStatus] = useState<{ type: 'info' | 'success' | 'error'; msg: string } | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setStatus(null);
-      setResetToken(null);
-      setNewPassword('');
-      if (session?.mobile) {
-        setMobile(session.mobile);
-      }
+    setStatus(null);
+    setResetToken(null);
+    setNewPassword('');
+    if (session?.mobile) {
+      setMobile(session.mobile);
     }
-  }, [isOpen, session?.mobile]);
-
-  if (!isOpen) return null;
+  }, [session?.mobile, session?.sessionId]);
 
   const handleModeSwitch = (mode: 'otp' | 'password') => {
     setLoginMode(mode);
@@ -159,7 +159,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         setResetToken(null);
         setNewPassword('');
         setStatus({ type: 'success', msg: 'Logged in & RWA batches synced!' });
-        setTimeout(() => onClose(), 450);
+        if (onClose) setTimeout(() => onClose(), 450);
       } else {
         setStatus({ type: 'error', msg: data.msg || 'Could not complete password update.' });
       }
@@ -229,7 +229,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         setOtp('');
         setOtpRequestId('');
         setStatus({ type: 'success', msg: 'Logged in & RWA batches synced!' });
-        setTimeout(() => onClose(), 450);
+        if (onClose) setTimeout(() => onClose(), 450);
       } else {
         setStatus({ type: 'error', msg: data.msg || 'Invalid OTP or login failed.' });
       }
@@ -301,7 +301,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         return;
       }
 
-      // Trigger immediate batch fetch for this account to guarantee the latest catalog & user batches
       let fetchedCatalog: Batch[] | undefined = Array.isArray(loginData.catalogBatches)
         ? loginData.catalogBatches
         : undefined;
@@ -365,7 +364,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setPassword('');
       setShowPassword(false);
       setStatus({ type: 'success', msg: 'Logged in & RWA batches synced!' });
-      setTimeout(() => onClose(), 450);
+      if (onClose) setTimeout(() => onClose(), 450);
     } catch {
       setStatus({ type: 'error', msg: 'Network error while signing in.' });
     } finally {
@@ -395,16 +394,309 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setPassword('');
       setResetToken(null);
       setNewPassword('');
-      setStatus({ type: 'info', msg: 'Logged out. Your catalog and saved batches remain intact.' });
+      setStatus({ type: 'info', msg: 'Logged out.' });
+      if (onClose) onClose();
     } finally {
       setLoggingOut(false);
     }
   };
 
   return (
+    <>
+      <div className="mb-5">
+        <p className="text-[11px] font-bold tracking-[0.18em] uppercase text-blue-400 mb-1">
+          ROJGAR WITH ANKIT ACCOUNT
+        </p>
+        <h2 className="text-xl font-bold text-white font-heading">
+          {session ? 'Account & Batch Sync' : 'Sign In to Continue'}
+        </h2>
+        <p className="text-xs text-zinc-400 mt-1">
+          {session
+            ? 'Your synced RWA batches and persistent session stay saved across reloads.'
+            : 'Sign in with OTP or your Rojgar With Ankit credentials to access batches & lectures.'}
+        </p>
+      </div>
+
+      {status && (
+        <div
+          className={`mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2 border ${
+            status.type === 'error'
+              ? 'bg-rose-500/10 text-rose-300 border-rose-500/25'
+              : status.type === 'success'
+              ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+              : 'bg-blue-500/10 text-blue-300 border-blue-500/25'
+          }`}
+        >
+          {status.type === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          ) : (
+            <CheckCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{status.msg}</span>
+        </div>
+      )}
+
+      {session ? (
+        <div className="space-y-4">
+          <div className="bg-[#131620] border border-white/[0.07] rounded-2xl p-4 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-400">User</span>
+              <span className="text-white font-semibold">
+                {session.firstName
+                  ? session.mobile
+                    ? `${session.firstName} (${session.mobile})`
+                    : session.firstName
+                  : session.mobile || session.userId}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-400">User ID</span>
+              <span className="text-zinc-300 font-mono text-[11px]">{session.userId}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-400">Saved / Enrolled Batches</span>
+              <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <button
+              type="button"
+              onClick={handleManualSync}
+              disabled={syncing}
+              className="flex-1 py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? 'Syncing...' : 'Sync Batches'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogoutClick}
+              disabled={loggingOut}
+              className="py-3 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
+            </button>
+          </div>
+        </div>
+      ) : resetToken ? (
+        <form onSubmit={handleCompletePasswordReset} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              Set New Password
+            </label>
+            <div className="relative">
+              <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type={showPassword ? 'text' : 'password'}
+                placeholder="Enter new password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-white transition-colors"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+          <button
+            type="submit"
+            disabled={verifying}
+            className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+          >
+            <LogIn className="w-4 h-4" />
+            <span>{verifying ? 'Saving & Syncing...' : 'Save Password & Sync Batches'}</span>
+          </button>
+        </form>
+      ) : (
+        <div>
+          <div
+            role="tablist"
+            aria-label="Login method"
+            className="grid grid-cols-2 gap-1 p-1 mb-4 bg-[#131620] border border-white/[0.08] rounded-xl"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={loginMode === 'otp'}
+              onClick={() => handleModeSwitch('otp')}
+              className={`py-2 px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                loginMode === 'otp'
+                  ? 'bg-[#1d2232] text-white border border-white/10 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>OTP Login</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={loginMode === 'password'}
+              onClick={() => handleModeSwitch('password')}
+              className={`py-2 px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                loginMode === 'password'
+                  ? 'bg-[#1d2232] text-white border border-white/10 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>ID &amp; Pass</span>
+            </button>
+          </div>
+
+          {loginMode === 'otp' ? (
+            <form onSubmit={handleVerifyLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Mobile Number or Email
+                </label>
+                <div className="flex gap-2">
+                  <div className="relative flex-1">
+                    <Smartphone className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      inputMode="tel"
+                      placeholder="Enter 10-digit mobile or email"
+                      value={mobile}
+                      onChange={(e) => setMobile(e.target.value)}
+                      className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSendOtp}
+                    disabled={sendingOtp}
+                    className="px-4 py-2.5 rounded-xl bg-[#1a1f2e] hover:bg-[#23293d] border border-white/10 text-white text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-60"
+                  >
+                    {sendingOtp ? 'Sending...' : 'Send OTP'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  OTP Code
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="Enter 4-digit OTP"
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value)}
+                    className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={verifying}
+                className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>{verifying ? 'Verifying & Syncing...' : 'Login & Sync Batches'}</span>
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handlePasswordLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Mobile Number / Email
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    autoComplete="username"
+                    placeholder="Enter mobile number or email"
+                    value={loginId}
+                    onChange={(e) => setLoginId(e.target.value)}
+                    className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    placeholder="Enter password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-white transition-colors"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loggingInPassword}
+                className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>{loggingInPassword ? 'Logging in...' : 'Login'}</span>
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+    </>
+  );
+};
+
+interface LoginModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  session: UserSession | null;
+  enrolledCount: number;
+  localEnrolledIds: string[];
+  localBatches?: Batch[];
+  onLoginSuccess: (payload: LoginSuccessPayload) => void;
+  onSessionUpdate?: (session: UserSession) => void;
+  onSyncNow: () => Promise<void>;
+  onLogout: () => Promise<void>;
+}
+
+export const LoginModal: React.FC<LoginModalProps> = ({
+  isOpen,
+  onClose,
+  session,
+  enrolledCount,
+  localEnrolledIds,
+  onLoginSuccess,
+  onSessionUpdate,
+  onSyncNow,
+  onLogout
+}) => {
+  if (!isOpen) return null;
+
+  return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
       <div className="absolute inset-0" onClick={onClose} />
-      <div className="relative w-full max-w-md bg-[#0d0f15] border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl z-10 overflow-hidden">
+      <div className="relative w-full max-w-md bg-[#0d0f15] border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl z-10 overflow-hidden max-h-[92vh] overflow-y-auto">
         <button
           onClick={onClose}
           className="absolute top-4 right-4 p-2 text-zinc-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors"
@@ -413,266 +705,16 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           <X className="w-5 h-5" />
         </button>
 
-        <div className="mb-5">
-          <p className="text-[11px] font-bold tracking-[0.18em] uppercase text-blue-400 mb-1">
-            ROJGAR WITH ANKIT ACCOUNT
-          </p>
-          <h2 className="text-xl font-bold text-white font-heading">
-            {session ? 'Account & Batch Sync' : 'Sign In with Rojgar With Ankit'}
-          </h2>
-          <p className="text-xs text-zinc-400 mt-1">
-            {session
-              ? 'Your synced RWA batches and enrolled list persist across reloads and sessions.'
-              : 'Sign in with your Rojgar With Ankit credentials to sync your purchased batches automatically.'}
-          </p>
-        </div>
-
-        {status && (
-          <div
-            className={`mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2 border ${
-              status.type === 'error'
-                ? 'bg-rose-500/10 text-rose-300 border-rose-500/25'
-                : status.type === 'success'
-                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
-                : 'bg-blue-500/10 text-blue-300 border-blue-500/25'
-            }`}
-          >
-            {status.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            ) : (
-              <CheckCircle className="w-4 h-4 shrink-0" />
-            )}
-            <span>{status.msg}</span>
-          </div>
-        )}
-
-        {session ? (
-          <div className="space-y-4">
-            <div className="bg-[#131620] border border-white/[0.07] rounded-2xl p-4 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">User</span>
-                <span className="text-white font-semibold">
-                  {session.firstName
-                    ? session.mobile
-                      ? `${session.firstName} (${session.mobile})`
-                      : session.firstName
-                    : session.mobile || session.userId}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">User ID</span>
-                <span className="text-zinc-300 font-mono text-[11px]">{session.userId}</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">Saved / Enrolled Batches</span>
-                <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
-              </div>
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <button
-                type="button"
-                onClick={handleManualSync}
-                disabled={syncing}
-                className="flex-1 py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                <span>{syncing ? 'Syncing...' : 'Sync Batches'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleLogoutClick}
-                disabled={loggingOut}
-                className="py-3 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
-              </button>
-            </div>
-          </div>
-        ) : resetToken ? (
-          <form onSubmit={handleCompletePasswordReset} className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                Set New Password
-              </label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  placeholder="Enter new password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-white transition-colors"
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
-            <button
-              type="submit"
-              disabled={verifying}
-              className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-            >
-              <LogIn className="w-4 h-4" />
-              <span>{verifying ? 'Saving & Syncing...' : 'Save Password & Sync Batches'}</span>
-            </button>
-          </form>
-        ) : (
-          <div>
-            <div
-              role="tablist"
-              aria-label="Login method"
-              className="grid grid-cols-2 gap-1 p-1 mb-4 bg-[#131620] border border-white/[0.08] rounded-xl"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={loginMode === 'otp'}
-                onClick={() => handleModeSwitch('otp')}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  loginMode === 'otp'
-                    ? 'bg-[#1d2232] text-white border border-white/10 shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
-                }`}
-              >
-                <Smartphone className="w-3.5 h-3.5" />
-                <span>OTP Login</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={loginMode === 'password'}
-                onClick={() => handleModeSwitch('password')}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  loginMode === 'password'
-                    ? 'bg-[#1d2232] text-white border border-white/10 shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
-                }`}
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>ID &amp; Password</span>
-              </button>
-            </div>
-
-            {loginMode === 'otp' ? (
-              <form onSubmit={handleVerifyLogin} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Mobile Number or Email
-                  </label>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <Smartphone className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        inputMode="tel"
-                        placeholder="Enter 10-digit mobile or email"
-                        value={mobile}
-                        onChange={(e) => setMobile(e.target.value)}
-                        className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleSendOtp}
-                      disabled={sendingOtp}
-                      className="px-4 py-2.5 rounded-xl bg-[#1a1f2e] hover:bg-[#23293d] border border-white/10 text-white text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-60"
-                    >
-                      {sendingOtp ? 'Sending...' : 'Send OTP'}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    OTP Code
-                  </label>
-                  <div className="relative">
-                    <KeyRound className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      placeholder="Enter 4-digit OTP"
-                      value={otp}
-                      onChange={(e) => setOtp(e.target.value)}
-                      className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={verifying}
-                  className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-                >
-                  <LogIn className="w-4 h-4" />
-                  <span>{verifying ? 'Verifying & Syncing...' : 'Login & Sync Batches'}</span>
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={handlePasswordLogin} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Mobile Number / Email
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      autoComplete="username"
-                      placeholder="Enter mobile number or email"
-                      value={loginId}
-                      onChange={(e) => setLoginId(e.target.value)}
-                      className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Password
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      autoComplete="current-password"
-                      placeholder="Enter password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-white transition-colors"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loggingInPassword}
-                  className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-                >
-                  <LogIn className="w-4 h-4" />
-                  <span>{loggingInPassword ? 'Logging in...' : 'Login'}</span>
-                </button>
-              </form>
-            )}
-          </div>
-        )}
+        <AuthCardContent
+          session={session}
+          enrolledCount={enrolledCount}
+          localEnrolledIds={localEnrolledIds}
+          onLoginSuccess={onLoginSuccess}
+          onSessionUpdate={onSessionUpdate}
+          onSyncNow={onSyncNow}
+          onLogout={onLogout}
+          onClose={onClose}
+        />
       </div>
     </div>
   );

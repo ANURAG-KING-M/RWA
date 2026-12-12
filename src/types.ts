@@ -28,6 +28,8 @@ export interface UserSession {
   mobile: string;
   email?: string;
   firstName?: string;
+  username?: string;
+  expiresAt?: string;
   syncedAt?: string;
 }
 

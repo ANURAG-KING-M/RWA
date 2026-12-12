@@ -13,6 +13,9 @@ import { PdfViewerModal } from './components/PdfViewerModal.tsx';
 import { TelegramModal } from './components/TelegramModal.tsx';
 import { AboutModal } from './components/AboutModal.tsx';
 import { LoginModal } from './components/LoginModal.tsx';
+import { AuthGate } from './components/AuthGate.tsx';
+import { KeyVerificationModal } from './components/KeyVerificationModal.tsx';
+import { isStudyKeyUnlocked } from './utils/studyKeyAuth.ts';
 import type { Batch, ContentItem, RwaCategory, UserSession } from './types.ts';
 import localBatchesData from './data/batches.json';
 
@@ -121,10 +124,22 @@ export default function App() {
       return null;
     }
   });
+  const [checkingSession, setCheckingSession] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem(SESSION_STORAGE_KEY));
+    } catch {
+      return false;
+    }
+  });
+  const [startupCommunityClosed, setStartupCommunityClosed] = useState<boolean>(false);
 
   // Navigation / Modal states
   const [activeBatch, setActiveBatch] = useState<Batch | null>(null);
   const [activeVideo, setActiveVideo] = useState<{
+    item: ContentItem;
+    playlist: ContentItem[];
+  } | null>(null);
+  const [pendingVideoRequest, setPendingVideoRequest] = useState<{
     item: ContentItem;
     playlist: ContentItem[];
   } | null>(null);
@@ -268,7 +283,10 @@ export default function App() {
       }
 
       if (!cancelled) {
-        await fetchAndMergeBatches(currentSess);
+        setCheckingSession(false);
+        if (currentSess) {
+          await fetchAndMergeBatches(currentSess);
+        }
       }
     }
 
@@ -410,6 +428,13 @@ export default function App() {
     await fetchAndMergeBatches(session, { forceRefresh: true });
   };
 
+  const handleSessionUpdate = (nextSession: UserSession) => {
+    setSession(nextSession);
+    try {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+    } catch {}
+  };
+
   const handleLogout = async () => {
     if (session?.sessionId) {
       try {
@@ -423,6 +448,11 @@ export default function App() {
         });
       } catch {}
     }
+    setActiveBatch(null);
+    setActiveVideo(null);
+    setPendingVideoRequest(null);
+    setActivePdf(null);
+    setShowLoginModal(false);
     setSession(null);
     try {
       localStorage.removeItem(SESSION_STORAGE_KEY);
@@ -509,7 +539,11 @@ export default function App() {
 
   // Video Playlist handlers
   const handlePlayVideo = (videoItem: ContentItem, playlist: ContentItem[]) => {
-    setActiveVideo({ item: videoItem, playlist });
+    if (isStudyKeyUnlocked()) {
+      setActiveVideo({ item: videoItem, playlist });
+      return;
+    }
+    setPendingVideoRequest({ item: videoItem, playlist });
   };
 
   const currentVideoIndex = activeVideo
@@ -521,8 +555,14 @@ export default function App() {
 
   const handleNextVideo = () => {
     if (activeVideo && hasNextVideo) {
+      const nextItem = activeVideo.playlist[currentVideoIndex + 1];
+      if (!isStudyKeyUnlocked()) {
+        setActiveVideo(null);
+        setPendingVideoRequest({ item: nextItem, playlist: activeVideo.playlist });
+        return;
+      }
       setActiveVideo({
-        item: activeVideo.playlist[currentVideoIndex + 1],
+        item: nextItem,
         playlist: activeVideo.playlist
       });
     }
@@ -530,12 +570,51 @@ export default function App() {
 
   const handlePrevVideo = () => {
     if (activeVideo && hasPrevVideo) {
+      const prevItem = activeVideo.playlist[currentVideoIndex - 1];
+      if (!isStudyKeyUnlocked()) {
+        setActiveVideo(null);
+        setPendingVideoRequest({ item: prevItem, playlist: activeVideo.playlist });
+        return;
+      }
       setActiveVideo({
-        item: activeVideo.playlist[currentVideoIndex - 1],
+        item: prevItem,
         playlist: activeVideo.playlist
       });
     }
   };
+
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen w-full page-bg text-zinc-100 flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-white/20 border-t-white animate-spin" />
+      </div>
+    );
+  }
+
+  if (!startupCommunityClosed) {
+    return (
+      <div className="min-h-screen w-full page-bg text-zinc-100">
+        <TelegramModal
+          isOpen={true}
+          onClose={() => setStartupCommunityClosed(true)}
+          isStartupGate={!session}
+        />
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <AuthGate
+        session={session}
+        enrolledCount={enrolledIds.length}
+        localEnrolledIds={enrolledIds}
+        onLoginSuccess={handleLoginSuccess}
+        onSyncNow={handleSyncNow}
+        onLogout={handleLogout}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans page-bg text-zinc-100">
@@ -681,6 +760,19 @@ export default function App() {
         )}
       </main>
 
+      {/* Key Verification Modal (Required before Watch; unlocks 24h) */}
+      <KeyVerificationModal
+        isOpen={Boolean(pendingVideoRequest)}
+        videoTitle={pendingVideoRequest?.item.Title || pendingVideoRequest?.item.title}
+        onClose={() => setPendingVideoRequest(null)}
+        onVerified={() => {
+          if (pendingVideoRequest) {
+            setActiveVideo(pendingVideoRequest);
+            setPendingVideoRequest(null);
+          }
+        }}
+      />
+
       {/* Video Player Modal */}
       {activeVideo && activeBatch && (
         <VideoPlayerModal
@@ -729,6 +821,7 @@ export default function App() {
         localEnrolledIds={enrolledIds}
         localBatches={batches}
         onLoginSuccess={handleLoginSuccess}
+        onSessionUpdate={handleSessionUpdate}
         onSyncNow={handleSyncNow}
         onLogout={handleLogout}
       />
@@ -762,7 +855,7 @@ export default function App() {
               onClick={() => setShowTelegramModal(true)}
               className="hover:text-zinc-200 transition-colors"
             >
-              Telegram
+              WhatsApp &amp; Telegram
             </button>
             <button
               onClick={() => setShowAboutModal(true)}
